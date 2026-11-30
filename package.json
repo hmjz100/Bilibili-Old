@@ -18,7 +18,7 @@
 		"quill-delta-to-html-cb": "*"
 	},
 	"devDependencies": {
-		"@types/chrome": "^0.3.7",
+		"@types/chrome": "^0.3.8",
 		"@types/md5": "*",
 		"clean-css": "^5.3.3",
 		"esbuild": "*",
