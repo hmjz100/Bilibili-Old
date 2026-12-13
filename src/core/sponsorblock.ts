@@ -51,6 +51,28 @@ const AD_CATEGORIES: SBCategory[] = [
 export function bsbIsAdCategory(category: SBCategory) {
 	return AD_CATEGORIES.indexOf(category) >= 0;
 }
+/**
+ * 广告类分类的展示优先级（数组越靠前优先级越高）。  
+ * 同一视频同时存在多种类型时，按「赞助 > 自我推广 > 独家访问」取最高优先级展示。
+ */
+function bsbAdCategoryPriority(category: SBCategory) {
+	const index = AD_CATEGORIES.indexOf(category);
+	return index < 0 ? AD_CATEGORIES.length : index;
+}
+/** 从片段中挑出优先级最高的广告类片段 */
+function bsbBestAdSegment(segments: SBTime[]) {
+	let best: SBTime | undefined;
+	let bestPriority = Infinity;
+	for (const d of segments) {
+		if (!bsbIsAdCategory(d.category)) continue;
+		const priority = bsbAdCategoryPriority(d.category);
+		if (priority < bestPriority) {
+			best = d;
+			bestPriority = priority;
+		}
+	}
+	return best;
+}
 /** 胶囊内使用的短标签 */
 const shortLabels = new Map<SBCategory, string>([
 	[<SBCategory>'sponsor', '赞助'],
@@ -310,16 +332,17 @@ class BilibiliSponsorBlock {
 	 */
 	protected updateFullVideoBadge() {
 		const duration = Number(this.player()?.getDuration()) || 0;
-		const full = this.allSegments.find(d => {
+		// 全片标记可能有多个分类，按优先级（赞助 > 自我推广）选一个展示
+		const full = bsbBestAdSegment(this.allSegments.filter(d => {
 			if (d.actionType === SBActionType.Full) return true;
 			// 兼容：普通片段但起止覆盖整部视频
 			return d.segment.length === 2 && duration > 1 &&
 				d.segment[0] <= 0.5 && d.segment[1] >= duration - 1;
-		});
+		}));
 		// 移除旧标记
 		document.querySelectorAll('.bsb-full-badge').forEach(e => e.remove());
 		// 只展示广告类分类（赞助/自我推广），开场动画等不展示
-		if (!full || !bsbIsAdCategory(full.category)) return;
+		if (!full) return;
 		// 旧版页面：稿件信息条 `.tm-info`（显示分区、发布时间等）
 		const tmInfo = document.querySelector<HTMLElement>('.tm-info, .tminfo');
 		// 新版页面：播放器信息区
@@ -412,6 +435,7 @@ class BilibiliSponsorBlock {
 		const segmentsMap = await bsbGetSegmentsBatch(bvids);
 		segmentsMap.forEach((segments, bvid) => {
 			result.set(bvid, segments.filter(d =>
+				d.actionType === SBActionType.Full ||
 				d.actionType === SBActionType.Skip ||
 				d.actionType === SBActionType.Poi ||
 				d.actionType === SBActionType.Mute
@@ -1176,8 +1200,8 @@ class BilibiliSponsorBlock {
 	protected injectRecommendationBadge(bvid: string, host: HTMLElement, segments: SBTime[]) {
 		// 避免重复注入
 		if (host.querySelector('.bsb-recommend-badge')) return;
-		// 只展示广告类分类（赞助/自我推广）
-		const first = segments.find(d => bsbIsAdCategory(d.category));
+		// 只展示广告类分类；多种类型时按「赞助 > 自我推广」优先级取最高
+		const first = bsbBestAdSegment(segments);
 		if (!first) return;
 		const label = bsbCategoryShortLabel(first.category);
 		const color = bsbCategoryColor(first.category);
@@ -1185,7 +1209,9 @@ class BilibiliSponsorBlock {
 		const badge = document.createElement('bsb-badge');
 		badge.className = 'bsb-recommend-badge';
 		badge.textContent = label;
-		badge.title = `该视频有空降片段（${label}）`;
+		badge.title = first.actionType === SBActionType.Full
+			? `该视频整段为${label}内容`
+			: `该视频有空降片段（${label}）`;
 		badge.style.setProperty('background', color, 'important');
 		badge.style.setProperty('opacity', '0.75', 'important');
 		// 角标定位在封面左上角（内联 !important 以覆盖页面可能的定位样式）
