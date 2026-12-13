@@ -93,6 +93,22 @@ export const GM = new (class GM {
         postMessage({ $type: 'setValue', key, value });
     }
     /**
+     * 读取会话存储（扩展为 `chrome.storage.session`，用户脚本会覆写为 GM 存储）。  
+     * 会话存储随浏览器会话结束而清空，适合存放可重新获取的缓存。
+     */
+    getSessionValue<T>(key: string, def?: T) {
+        return new Promise((resolve: (value: T) => void, reject) => {
+            postMessage({ $type: 'getSessionValue', key, def }, resolve, reject);
+        });
+    }
+    /**
+     * 写入会话存储。
+     */
+    setSessionValue(key: string, value: any) {
+        postMessage({ $type: 'setSessionValue', key, value });
+        return Promise.resolve();
+    }
+    /**
      * 删除本地存储
      * @param key 主键（序列）
      */

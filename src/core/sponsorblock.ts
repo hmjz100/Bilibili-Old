@@ -8,9 +8,8 @@ import { AV } from "../utils/av";
 import { debug } from "../utils/debug";
 import {
 	BSB_CATEGORIES, BSBVoteType, bsbGetSegments, bsbSubmitSegments, bsbVote, bsbViewedVideoSponsorTime,
-	bsbHashPrefix, bsbRequest
+	bsbGetSegmentsBatch, bsbCacheVideoSegments, bsbEnsureServers
 } from "../io/api-bsb";
-import { SBSegmentBucket } from "../io/api-sponsorblock";
 import {
 	SBActionType, SBCategory, SBCategoryOption, SBHideType, SBSourceType, SBTime
 } from "../io/api-sponsorblock";
@@ -25,6 +24,8 @@ const noticeDelay = 2.5;
 const manualNoticeLead = 3;
 /** 单次扫描最多查询多少个视频卡片（避免首页一次性请求过多） */
 const maxCardQueryPerScan = 30;
+/** 片段获取失败后的重试间隔 /ms */
+const lookupRetryDelay = 30 * 1000;
 /** 分类行为展示名 */
 const optionLabels = ['禁用', '仅展示', '手动跳过', '自动跳过'];
 
@@ -220,6 +221,10 @@ class BilibiliSponsorBlock {
 	protected counted = new Set<string>();
 	/** 正在请求片段 */
 	protected fetching = false;
+	/** 请求期间又被要求重新获取（如服务器列表变动），本次结束后补一次 */
+	protected pendingLookup = false;
+	/** 补查时是否强制忽略缓存 */
+	protected pendingIgnoreCache = false;
 	/** 用户主动撤销过自动跳过的片段 UUID */
 	protected cancelled = new Set<string>();
 	constructor() {
@@ -257,6 +262,7 @@ class BilibiliSponsorBlock {
 	/** 重置当前稿件状态 */
 	protected reset() {
 		this.cancelSchedule();
+		this.cancelRetry();
 		this.hideNotice();
 		const prevBvid = this.bvidKey;
 		this.updateIdentity();
@@ -267,6 +273,7 @@ class BilibiliSponsorBlock {
 		// 稿件切换才丢弃草稿与旧数据，切P/刷新保留
 		if (prevBvid !== this.bvidKey) {
 			this.submitting = [];
+			this.creatingSegment = undefined;
 			this.rawSegments = [];
 			this.loadedBvid = '';
 		}
@@ -336,14 +343,25 @@ class BilibiliSponsorBlock {
 	protected downvoted = new Set<string>();
 	/** 请求片段 */
 	protected async lookup(ignoreCache = false) {
-		if (this.fetching) return;
+		if (this.fetching) {
+			this.pendingLookup = true;
+			this.pendingIgnoreCache = this.pendingIgnoreCache || ignoreCache;
+			return;
+		}
 		if (!this.available) return;
 		this.fetching = true;
 		const bvidKey = this.bvidKey;
 		try {
-			const buckets = await bsbGetSegments(this.bvid, ignoreCache);
+			const { segments, status } = await bsbGetSegments(this.bvid, ignoreCache);
 			if (this.bvidKey !== bvidKey) return; // 请求期间已切换稿件
-			this.rawSegments = buckets.find(d => d.videoID === this.bvid)?.segments ?? [];
+			// 所有服务器都失败：不标记为已加载，稍后自动重试，避免一次网络波动导致整段视频都没有片段
+			if (status === -1) {
+				debug.warn('空降助手：获取片段失败，稍后重试');
+				this.scheduleRetry(ignoreCache);
+				return;
+			}
+			this.cancelRetry();
+			this.rawSegments = segments;
 			this.loadedBvid = bvidKey;
 			this.applySegments();
 			debug('空降助手：获取片段', this.rawSegments.length, '当前分P', this.segments.length);
@@ -351,49 +369,54 @@ class BilibiliSponsorBlock {
 			this.startSchedule();
 		} catch (e) {
 			debug.error('空降助手：获取片段出错', e);
+			this.scheduleRetry(ignoreCache);
 		} finally {
 			this.fetching = false;
+			// 请求期间服务器列表/稿件可能已变动，补一次最新数据的查询
+			if (this.pendingLookup) {
+				const pendingIgnoreCache = this.pendingIgnoreCache;
+				this.pendingLookup = false;
+				this.pendingIgnoreCache = false;
+				this.lookup(pendingIgnoreCache);
+			}
 		}
+	}
+	/** 获取失败后的重试定时器 */
+	protected retryTimer?: number;
+	/** 重试时是否强制忽略缓存 */
+	protected retryIgnoreCache = false;
+	/** 安排一次失败重试 */
+	protected scheduleRetry(ignoreCache = false) {
+		this.cancelRetry();
+		this.retryIgnoreCache = ignoreCache;
+		this.retryTimer = setTimeout(() => {
+			this.retryTimer = undefined;
+			const ignore = this.retryIgnoreCache;
+			this.retryIgnoreCache = false;
+			if (this.available && !this.fetching) this.lookup(ignore);
+		}, lookupRetryDelay);
+	}
+	/** 取消失败重试 */
+	protected cancelRetry() {
+		this.retryTimer && clearTimeout(this.retryTimer);
+		this.retryTimer = undefined;
+		this.retryIgnoreCache = false;
 	}
 	/**
 	 * 批量查询多个 bvid 的片段  
-	 * 返回 Map<bvid, SBTime[]>，value 为该稿件的片段列表（无片段则为空数组）
+	 * 返回 Map<bvid, SBTime[]>，只包含成功获取的稿件（无片段时为空数组）
 	 */
 	async checkMultipleBvids(bvids: string[]): Promise<Map<string, SBTime[]>> {
 		const result = new Map<string, SBTime[]>();
 		if (!bvids.length) return result;
-		// 按前缀分组
-		const groups = new Map<string, string[]>();
-		for (const bvid of bvids) {
-			const prefix = await bsbHashPrefix(bvid);
-			const arr = groups.get(prefix) ?? [];
-			arr.push(bvid);
-			groups.set(prefix, arr);
-		}
-		debug('空降助手：查询推荐视频', bvids.length, '个稿件', groups.size, '个分桶');
-		// 限制并发地获取每个前缀的桶
-		const entries = Array.from(groups.entries());
-		const concurrency = 4;
-		for (let i = 0; i < entries.length; i += concurrency) {
-			await Promise.all(entries.slice(i, i + concurrency).map(async ([prefix, groupBvids]) => {
-				try {
-					const response = await bsbRequest<SBSegmentBucket[]>('GET', `/api/skipSegments/${prefix}`);
-					const buckets = response.data ?? [];
-					for (const bvid of groupBvids) {
-						const bucket = buckets.find((d: SBSegmentBucket) => d.videoID === bvid);
-						const segments = (bucket?.segments ?? []).filter((d: SBTime) =>
-							d.actionType === SBActionType.Skip ||
-							d.actionType === SBActionType.Poi ||
-							d.actionType === SBActionType.Mute
-						);
-						result.set(bvid, segments);
-					}
-				} catch (e) {
-					debug.error('空降助手：查询推荐视频出错', prefix, e);
-					groupBvids.forEach(b => result.set(b, []));
-				}
-			}));
-		}
+		const segmentsMap = await bsbGetSegmentsBatch(bvids);
+		segmentsMap.forEach((segments, bvid) => {
+			result.set(bvid, segments.filter(d =>
+				d.actionType === SBActionType.Skip ||
+				d.actionType === SBActionType.Poi ||
+				d.actionType === SBActionType.Mute
+			));
+		});
 		return result;
 	}
 	/** 取消调度 */
@@ -854,12 +877,18 @@ class BilibiliSponsorBlock {
 			if (status === 200 && segments.length) {
 				// 用服务器返回的正式 UUID 替换本地草稿
 				segments.forEach((d, i) => drafts[i] && (drafts[i].UUID = d.UUID));
-				this.segments = this.segments.concat(segments.map(d => ({ ...d, source: SBSourceType.Server })))
-					.sort((a, b) => a.segment[0] - b.segment[0]);
+				// 同时写回原始数据与视频缓存，否则之后的重建/缓存命中会丢掉刚提交的片段
+				this.rawSegments = this.rawSegments.concat(segments.map(d => ({
+					...d,
+					cid: d.cid ?? this.cid,
+					source: SBSourceType.Server
+				}))).sort((a, b) => a.segment[0] - b.segment[0]);
+				await bsbCacheVideoSegments(this.bvidKey, this.rawSegments);
 				msg.push('------ 提交成功 ------');
 				msg.type = 'success';
 				this.submitting = this.submitting.filter(d => !drafts.includes(d));
 				this.creatingSegment = undefined;
+				this.applySegments();
 				this.renderPreviewBar();
 				this.startSchedule();
 			} else {
@@ -1014,6 +1043,8 @@ class BilibiliSponsorBlock {
 		if (this.cardScannerStarted) return;
 		this.cardScannerStarted = true;
 		this.injectStyle();
+		// 首次运行/未配置服务器时，尽早从社区列表拉取可用服务器
+		bsbEnsureServers();
 		setInterval(() => {
 			// 旧版页面会重建 `<head>`，样式可能被冲掉，需重新挂载
 			this.injectStyle();
@@ -1029,32 +1060,47 @@ class BilibiliSponsorBlock {
 			if (!user.userStatus?.bsb.enabled) return;
 			this.scanAndMarkRecommendations();
 		}, 5000);
-	}	/**
+	}
+	/** 正在扫描视频卡片（避免请求耗时导致定时器重入、重复请求） */
+	protected scanningCards = false;
+	/** 卡片查询全部失败后的重试时间戳 */
+	protected cardRetryAt = 0;
+	/**
 	 * 扫描页面上的视频卡片（通用），标记有空降片段的视频
 	 */
 	protected async scanAndMarkRecommendations() {
-		// 视频卡片标识开关关闭：清除已有标识并不再请求
-		if (!user.userStatus?.bsb.cardBadge) {
-			document.querySelectorAll('.bsb-recommend-badge').forEach(e => e.remove());
-			this.videoHasSkip.clear();
-			return;
-		}
-		// 收集页面上的所有视频卡片
-		const videoCards = this.collectVideoCards();
-		if (!videoCards.length) return;
-		// 只查询尚未查询过的稿件，避免重复请求
-		const pending = Array.from(new Set(videoCards.map(d => d.bvid)))
-			.filter(d => !this.videoHasSkip.has(d))
-			.slice(0, maxCardQueryPerScan);
-		if (pending.length) {
-			const results = await this.checkMultipleBvids(pending);
-			results.forEach((v, k) => this.videoHasSkip.set(k, v));
-		}
-		// 注入标记：列表可能被播放器重绘，故每次都补一次（已存在则跳过）
-		for (const d of videoCards) {
-			const segments = this.videoHasSkip.get(d.bvid);
-			if (!segments?.length) continue;
-			this.injectRecommendationBadge(d.bvid, d.host, segments);
+		if (this.scanningCards) return;
+		this.scanningCards = true;
+		try {
+			// 视频卡片标识开关关闭：清除已有标识并不再请求
+			if (!user.userStatus?.bsb.cardBadge) {
+				document.querySelectorAll('.bsb-recommend-badge').forEach(e => e.remove());
+				this.videoHasSkip.clear();
+				return;
+			}
+			// 上次查询全部失败：稍后再试，避免网络不可用时每 3 秒重试一轮
+			if (Date.now() < this.cardRetryAt) return;
+			// 收集页面上的所有视频卡片
+			const videoCards = this.collectVideoCards();
+			if (!videoCards.length) return;
+			// 只查询尚未查询过的稿件，避免重复请求
+			const pending = Array.from(new Set(videoCards.map(d => d.bvid)))
+				.filter(d => !this.videoHasSkip.has(d))
+				.slice(0, maxCardQueryPerScan);
+			if (pending.length) {
+				const results = await this.checkMultipleBvids(pending);
+				// 一个都没成功说明所有服务器都不可用，进入冷却
+				if (!results.size) this.cardRetryAt = Date.now() + 60 * 1000;
+				results.forEach((v, k) => this.videoHasSkip.set(k, v));
+			}
+			// 注入标记：列表可能被播放器重绘，故每次都补一次（已存在则跳过）
+			for (const d of videoCards) {
+				const segments = this.videoHasSkip.get(d.bvid);
+				if (!segments?.length) continue;
+				this.injectRecommendationBadge(d.bvid, d.host, segments);
+			}
+		} finally {
+			this.scanningCards = false;
 		}
 	}
 	/** 稿件的空降片段（查询结果缓存，避免重复请求） */
@@ -1192,6 +1238,17 @@ class BilibiliSponsorBlock {
 		this.applySegments();
 		this.renderPreviewBar();
 		this.startSchedule();
+	}
+	/**
+	 * 服务器列表变动后清空本地数据，并按新服务器重新获取当前稿件。  
+	 * 视频缓存已由 `bsbSetServers` 清理，这里只需丢弃稿件级缓存。
+	 */
+	applyServersChange() {
+		this.loadedBvid = '';
+		this.rawSegments = [];
+		this.videoHasSkip.clear();
+		this.cardRetryAt = 0;
+		this.reset();
 	}
 	/**
 	 * 对片段投票

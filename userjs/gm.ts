@@ -34,3 +34,11 @@ GM.fetch = function (input: RequestInfo | URL, init?: RequestInit) {
         });
     });
 }
+
+// 用户脚本没有扩展的会话存储，降级为 GM 存储的独立键（缓存条目自带过期时间）
+GM.getSessionValue = function <T>(key: string, def?: T) {
+    return GM.getValue<T>(key, def);
+}
+GM.setSessionValue = function (key: string, value: any) {
+    return Promise.resolve(GM.setValue(key, value));
+}

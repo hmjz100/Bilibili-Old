@@ -28,7 +28,6 @@ import { Desc } from "./ui/desc";
 import { BilioldEntry } from "./ui/entry";
 import { BiliOldInterface } from "./ui/interface";
 import { SettingItem } from "./ui/item";
-import { setBSBUseTestEnvironment } from "../io/api-bsb";
 import { Menuitem } from "./ui/menu";
 import { PushButton } from "./ui/utils/button";
 import { CheckBoxs } from "./ui/utils/checkbox";
@@ -39,7 +38,10 @@ import { SwitchButton } from "./ui/utils/switch";
 import { user } from "./user";
 import { userStatus } from "./userstatus";
 import { UPOS } from "./videolimit";
-import { BSB_CATEGORIES, BSBVoteType } from "../io/api-bsb";
+import {
+	BSB_BUILTIN_SERVER, BSB_CATEGORIES, BSB_SERVER_LIST_URL, BSBVoteType, bsbEnsureServers, bsbGetServers,
+	bsbRefreshServers, bsbSetServers, validateBSBServer
+} from "../io/api-bsb";
 import { SBCategoryOption, SBSourceType } from "../io/api-sponsorblock";
 import { addElement } from "../utils/element";
 import md5 from "md5";
@@ -395,6 +397,401 @@ export class UI {
 		});
 		document.body.appendChild(box);
 	}
+	/**
+	 * 显示空降助手服务器管理，可添加 / 删除 / 修改 / 获取新服务器。  
+	 * 服务器地址保存为完整接口前缀（如 `https://bsb.prts.cc/api/`），请求时按列表顺序自动回退。
+	 */
+	protected showBSBServers() {
+		const box = document.createElement('div');
+		const shadow = box.attachShadow({ mode: 'closed' });
+		shadow.innerHTML = `<div class="box">
+	<div class="contain">
+		<div class="title">空降助手服务器</div>
+		<div class="toolbar">
+			<button type="button" class="add">添加</button>
+			<button type="button" class="fetch">获取新</button>
+			<span class="hint">自上而下依次尝试</span>
+		</div>
+		<div class="list"></div>
+		<div class="editor" hidden>
+			<input type="text" spellcheck="false" placeholder="https://example.com/api/">
+			<div class="editor-btns">
+				<button type="button" class="save">保存</button>
+				<button type="button" class="cancel">取消</button>
+			</div>
+			<div class="tip">请手动输入完整前缀（含 <code>https://</code> 与 <code>/api/</code>），例如 <code>https://bsb.prts.cc/api/</code></div>
+		</div>
+		<div class="footer"></div>
+	</div>
+	<div class="fork"></div>
+</div>
+<style type="text/css">
+	.box {
+		top: 50%;
+		left: 50%;
+		transform: translateX(-50%) translateY(-50%);
+		transition: 0.3s cubic-bezier(0.22, 0.61, 0.36, 1);
+		padding: 12px;
+		background-color: #fff;
+		color: black;
+		border-radius: 8px;
+		box-shadow: 0 4px 12px 0 rgb(0 0 0 / 5%);
+		border: 1px solid rgba(136, 136, 136, 0.13333);
+		box-sizing: border-box;
+		position: fixed;
+		font-size: 13px;
+		z-index: 11115;
+		line-height: 14px;
+		width: min(560px, 92vw);
+		max-height: 80vh;
+		overflow: hidden;
+	}
+	.contain {
+		display: flex;
+		flex-direction: column;
+		max-height: 80vh;
+		gap: 8px;
+	}
+	.fork {
+		position: absolute;
+		transform: scale(0.8);
+		right: 10px;
+		top: 10px;
+		height: 20px;
+		width: 20px;
+		pointer-events: visible;
+		cursor: pointer;
+	}
+	.fork:hover {
+		border-radius: 50%;
+		background-color: rgba(0, 0, 0, 10%);
+	}
+	.fork svg {
+		width: 14px;
+		height: 14px;
+		fill: #999;
+	}
+	.fork:hover svg {
+		fill: #333;
+	}
+	.title {
+		font-weight: bold;
+		text-align: center;
+		padding: 0 28px 8px 0;
+		border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+	}
+	.toolbar {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+	}
+	.toolbar button, .editor-btns button, .ops button {
+		padding: 3px 8px;
+		border: 0;
+		border-radius: 3px;
+		background: #f0f0f0;
+		cursor: pointer;
+		font-size: 12px;
+		line-height: 1.4;
+		transition: background 0.15s;
+	}
+	.toolbar button:hover, .editor-btns button:hover, .ops button:hover {
+		background: #e0e0e0;
+	}
+	.toolbar button:disabled, .ops button:disabled {
+		opacity: .4;
+		cursor: default;
+	}
+	.toolbar .add {
+		background: #00a1d6;
+		color: #fff;
+	}
+	.toolbar .add:hover {
+		background: #00b4e6;
+	}
+	.hint {
+		margin-left: auto;
+		color: #999;
+		font-size: 11px;
+	}
+	.list {
+		overflow: auto;
+		min-height: 40px;
+	}
+	.row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 6px 0;
+		border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+		font-size: 12px;
+	}
+	.row:last-child {
+		border-bottom: none;
+	}
+	.idx {
+		width: 18px;
+		flex-shrink: 0;
+		color: #999;
+		text-align: right;
+	}
+	.url {
+		flex: 1;
+		min-width: 0;
+		font-family: monospace;
+		font-size: 11px;
+		word-break: break-all;
+	}
+	.builtin {
+		flex-shrink: 0;
+		padding: 1px 6px;
+		border-radius: 2px;
+		background: #00a1d6;
+		color: #fff;
+		font-size: 10px;
+	}
+	.ops {
+		display: flex;
+		gap: 4px;
+		flex-shrink: 0;
+	}
+	.ops button[data-act="del"]:hover {
+		background: #f66;
+		color: #fff;
+	}
+	.empty {
+		padding: 16px 0;
+		text-align: center;
+		color: #999;
+		font-size: 12px;
+	}
+	.editor {
+		padding-top: 8px;
+		border-top: 1px solid rgba(0, 0, 0, 0.08);
+	}
+	.editor[hidden] {
+		display: none;
+	}
+	.editor input {
+		box-sizing: border-box;
+		width: 100%;
+		padding: 5px 8px;
+		border: 1px solid #ccc;
+		border-radius: 4px;
+		font-family: monospace;
+		font-size: 12px;
+		outline: none;
+	}
+	.editor input:focus {
+		border-color: #00a1d6;
+	}
+	.editor-btns {
+		display: flex;
+		gap: 6px;
+		margin-top: 6px;
+	}
+	.editor-btns .save {
+		background: #00a1d6;
+		color: #fff;
+	}
+	.editor-btns .save:hover {
+		background: #00b4e6;
+	}
+	.tip {
+		margin-top: 6px;
+		color: #999;
+		font-size: 11px;
+		line-height: 1.5;
+	}
+	.footer {
+		color: #999;
+		font-size: 11px;
+		line-height: 1.6;
+		border-top: 1px solid rgba(0, 0, 0, 0.06);
+		padding-top: 6px;
+	}
+	.footer code {
+		color: #666;
+	}
+</style>`;
+		const title = shadow.querySelector('.title') as HTMLDivElement;
+		const list = shadow.querySelector('.list') as HTMLDivElement;
+		const editor = shadow.querySelector('.editor') as HTMLDivElement;
+		const input = shadow.querySelector('input') as HTMLInputElement;
+		const addBtn = shadow.querySelector('.add') as HTMLButtonElement;
+		const fetchBtn = shadow.querySelector('.fetch') as HTMLButtonElement;
+		const saveBtn = shadow.querySelector('.save') as HTMLButtonElement;
+		const cancelBtn = shadow.querySelector('.cancel') as HTMLButtonElement;
+		const footer = shadow.querySelector('.footer') as HTMLDivElement;
+		const fork = shadow.querySelector('.fork') as HTMLDivElement;
+		/** 正在编辑的服务器下标，`-1` 表示新增，`null` 表示未编辑 */
+		let editingIndex: number | null = null;
+		/** 正在获取服务器列表 */
+		let fetching = false;
+		const escapeHTML = (value: string) => value.replace(/[&<>"']/g, c => (<Record<string, string>>{
+			'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+		})[c]);
+		const render = () => {
+			const servers = bsbGetServers();
+			title.textContent = `空降助手服务器（${servers.length}）`;
+			list.innerHTML = servers.length ? servers.map((url, i) => `<div class="row" data-i="${i}">
+				<span class="idx">${i + 1}</span>
+				<span class="url" title="${escapeHTML(url)}">${escapeHTML(url)}</span>
+				${url === BSB_BUILTIN_SERVER ? '<span class="builtin">内置</span>' : ''}
+				<span class="ops">
+					<button type="button" data-act="up" title="上移"${i === 0 ? ' disabled' : ''}>↑</button>
+					<button type="button" data-act="down" title="下移"${i === servers.length - 1 ? ' disabled' : ''}>↓</button>
+					<button type="button" data-act="edit">修改</button>
+					<button type="button" data-act="del">删除</button>
+				</span>
+			</div>`).join('') : '<div class="empty">尚未配置服务器。请求时将使用内置服务器。</div>';
+			editor.hidden = editingIndex === null;
+			saveBtn.textContent = editingIndex === -1 ? '添加' : '保存';
+			const updatedAt = Number(user.userStatus!.bsb.serversUpdatedAt) || 0;
+			footer.innerHTML = `内置服务器：<code>${escapeHTML(BSB_BUILTIN_SERVER)}</code><br>
+				首次运行或尚未配置时，会从 <a href="${BSB_SERVER_LIST_URL}" target="_blank">社区服务器列表</a> 自动获取，并按「服务器地址 + <code>/api/</code>」补全。<br>
+				${updatedAt ? `列表最近更新：${new Date(updatedAt).toLocaleString()}` : '列表尚未从社区更新。'}`;
+		};
+		const cancel = () => {
+			editingIndex = null;
+			render();
+		};
+		/** 保存服务器列表并让当前稿件按新服务器重新获取数据 */
+		const persist = (servers: string[]) => {
+			bsbSetServers(servers);
+			sponsorBlock.applyServersChange();
+		};
+		const apply = () => {
+			const value = validateBSBServer(input.value);
+			if (!value) {
+				toast.error('服务器地址无效', '请手动输入完整前缀，例如 https://example.com/api/');
+				input.focus();
+				return;
+			}
+			const servers = bsbGetServers();
+			if (servers.some((d, i) => d === value && i !== editingIndex)) {
+				toast.warning('该服务器已在列表中');
+				return;
+			}
+			const adding = editingIndex === -1;
+			if (adding) servers.push(value);
+			else if (editingIndex !== null) servers[editingIndex] = value;
+			persist(servers);
+			editingIndex = null;
+			render();
+			toast.success(adding ? '已添加服务器' : '已保存服务器地址');
+		};
+		addBtn.addEventListener('click', () => {
+			editingIndex = -1;
+			input.value = '';
+			render();
+			input.focus();
+		});
+		saveBtn.addEventListener('click', apply);
+		cancelBtn.addEventListener('click', cancel);
+		input.addEventListener('keydown', (e: KeyboardEvent) => {
+			// 中文输入法确认候选词时也会触发 Enter，不能当作提交
+			if (e.isComposing) return;
+			if (e.key === 'Enter') {
+				e.preventDefault();
+				apply();
+			} else if (e.key === 'Escape') {
+				e.preventDefault();
+				cancel();
+			}
+		});
+		list.addEventListener('click', (e: Event) => {
+			const btn = (<HTMLElement>e.target).closest('button');
+			if (!btn) return;
+			const row = btn.closest('.row') as HTMLElement | null;
+			const index = Number(row?.dataset.i);
+			const servers = bsbGetServers();
+			if (!Number.isInteger(index) || index < 0 || index >= servers.length) return;
+			const swap = (a: number, b: number) => {
+				const temp = servers[a];
+				servers[a] = servers[b];
+				servers[b] = temp;
+			};
+			switch (btn.dataset.act) {
+				case 'edit':
+					editingIndex = index;
+					input.value = servers[index];
+					render();
+					input.focus();
+					input.select();
+					break;
+				case 'del':
+					servers.splice(index, 1);
+					persist(servers);
+					if (editingIndex === index) editingIndex = null;
+					else if (editingIndex !== null && editingIndex > index) editingIndex--;
+					render();
+					toast.success('已删除服务器');
+					break;
+				case 'up':
+					if (index > 0) {
+						swap(index, index - 1);
+						persist(servers);
+						if (editingIndex === index) editingIndex = index - 1;
+						else if (editingIndex === index - 1) editingIndex = index;
+						render();
+					}
+					break;
+				case 'down':
+					if (index < servers.length - 1) {
+						swap(index, index + 1);
+						persist(servers);
+						if (editingIndex === index) editingIndex = index + 1;
+						else if (editingIndex === index + 1) editingIndex = index;
+						render();
+					}
+					break;
+				default:
+					break;
+			}
+		});
+		fetchBtn.addEventListener('click', async () => {
+			if (fetching) return;
+			fetching = true;
+			fetchBtn.disabled = true;
+			const text = fetchBtn.textContent;
+			fetchBtn.textContent = '获取中…';
+			try {
+				const { added, total } = await bsbRefreshServers();
+				sponsorBlock.applyServersChange();
+				render();
+				toast.success(`已获取服务器列表：新增 ${added} 个，共 ${total} 个`);
+			} catch (e) {
+				toast.error('获取服务器列表失败！', e);
+			} finally {
+				fetching = false;
+				fetchBtn.disabled = false;
+				fetchBtn.textContent = text;
+			}
+		});
+		const hide = () => {
+			box.remove();
+			document.removeEventListener('click', outside);
+		};
+		const outside = (e: Event) => {
+			if (!box.contains(<Node>e.target)) hide();
+		};
+		fork.innerHTML = svgFork;
+		fork.addEventListener('click', hide);
+		// 弹窗可能在 100ms 内被关闭，届时不要再挂载外部点击监听
+		setTimeout(() => {
+			document.body.contains(box) && document.addEventListener('click', outside);
+		}, 100);
+		document.body.appendChild(box);
+		render();
+		// 首次打开且尚未初始化：后台拉取社区列表，完成后刷新界面
+		if (!user.userStatus!.bsb.serversInitialized) {
+			bsbEnsureServers().then(() => {
+				render();
+				if (user.userStatus!.bsb.serversInitialized) sponsorBlock.applyServersChange();
+			});
+		}
+	}
 	/** 更新公开 ID 显示（私人 ID 经过 5000 次 SHA-256 计算） */
 	protected async updatePublicIdDisplay() {
 		const privateId = user.userStatus!.bsb.privateId || '';
@@ -421,14 +818,12 @@ export class UI {
 	/** 空降助手设置 */
 	protected initSettingSponsor() {
 		this.menuitem.sponsor.addSetting([
-			this.switch(<'bsb'>'bsb.enabled', '空降助手', '跳过视频中的赞助广告', svgSponsorBlock, undefined, '移植自 <a href="https://github.com/hanydd/BilibiliSponsorBlock" target="_blank">BilibiliSponsorBlock</a>（小电视空降助手）。启用后将自动从服务器获取其他用户标注的广告片段并跳过。片段数据由网友共同标注，并非所有视频都有数据，你也可以提交自己标注的片段为空降指挥部添砖加瓦。<br>※ 需要能够访问 bsbsb.top，网络不畅时请酌情禁用。'),
+			this.switch(<'bsb'>'bsb.enabled', '空降助手', '跳过视频中的赞助广告', svgSponsorBlock, undefined, '移植自 <a href="https://github.com/hanydd/BilibiliSponsorBlock" target="_blank">BilibiliSponsorBlock</a>（小电视空降助手）。启用后将自动从服务器获取其他用户标注的广告片段并跳过。片段数据由网友共同标注，并非所有视频都有数据，你也可以提交自己标注的片段为空降指挥部添砖加瓦。<br>※ 需要能够访问空降助手服务器，默认使用内置服务器 <code>https://bsb.prts.cc/api/</code>，可在【服务地址】中自定义并自动回退。'),
 			this.switch(<'bsb'>'bsb.notice', '跳过提示', '跳过广告时弹出提示', undefined, undefined, '跳过片段后在播放器视频区域的右下角弹出提示，可以点击【撤销】回退到片段开头。'),
 			this.switch(<'bsb'>'bsb.cardBadge', '视频卡片', '识别视频卡片中的视频是否有相关标记，并显示标识', undefined, undefined, '识别视频卡片中的视频是否有相关标记，并显示标识。<br>※ 页面中的推荐视频、"看过该视频的还喜欢"等相关视频卡片都会显示。<br>※ 关闭后不再请求服务器，可减少流量消耗。'),
-			this.switch(<'bsb'>'bsb.testEnvironment', '使用测试 API', '切换至测试环境开发用的服务器', undefined, () => {
-				const enabled = user.userStatus!.bsb.testEnvironment;
-				setBSBUseTestEnvironment(enabled);
-				toast.success(enabled ? '已切换到测试环境 API' : '已切换回正式环境 API');
-			}, '切换至测试环境开发用的服务器。测试环境与正式环境功能基本相同，数据是分开的。开启后将使用 bsbsb.top/test/api/** 接口。<br>※ 测试环境数据每天 5:00 从正式环境同步，不会污染正式环境数据。'),
+			this.button(<'bsb'>'bsb.servers', '服务地址', () => {
+				this.showBSBServers();
+			}, '管理空降助手服务器', '管理', svgNet, '按列表顺序依次尝试，请求失败时自动回退到下一个服务器。<br>※ 首次运行或尚未配置时，会从社区维护的服务器列表拉取可用服务器，并按「服务器地址 + /api/」补全后加入列表。<br>※ 手动添加时需要输入完整前缀（含 <code>https://</code> 与 <code>/api/</code>），不会自动补全。<br>※ 修改服务器后会自动按新列表重新获取当前视频的片段数据。'),
 			this.inputCustom(<'bsb'>'bsb.privateId', '用户私人 ID', {
 				prop: { placeholder: '留空则不传私人 ID，输入后自动计算公开 ID' }
 			}, v => {

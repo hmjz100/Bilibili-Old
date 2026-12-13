@@ -1,28 +1,355 @@
 import { objUrl } from "../utils/format/url";
 import { SBCategory, SBCategoryConfig, SBCategoryOption, SBSegmentBucket, SBActionType, SBTime } from "./api-sponsorblock";
-import { GM as _ } from '@jsc/extension';
+import { user } from "../core/user";
+import { debug } from "../utils/debug";
+import { BSBCacheEntry, clearBSBCache, loadBSBCache, saveBSBCache } from "./bsb-cache";
 
-/** 空降助手（小电视空降助手）服务器 — 正式环境 */
-export const BSB_SERVERS = ['https://bsbsb.top', 'https://bsbsb.cc', 'http://103.236.70.57:9876'];
+/** 内置服务器（完整接口前缀，请求时直接拼接接口路径） */
+export const BSB_BUILTIN_SERVER = 'https://bsb.prts.cc/api/';
 
-/** 测试环境服务器 — 每天 5:00 从正式环境同步数据，适合开发调试，不会污染正式数据 */
-export const BSB_TEST_SERVERS = ['https://bsbsb.top/test/api'];
+/** 社区维护的服务器列表，首次运行（或尚未配置服务器）时拉取 */
+export const BSB_SERVER_LIST_URL = 'https://nkbe.top/bilisponsorblock/servers.v4.json';
 
-/** 当前使用的服务器列表，可通过 setBSBUseTestEnvironment(true) 切换到测试环境 */
-let currentBServers = BSB_SERVERS;
+/** 拉取社区服务器列表的超时 /ms */
+const SERVER_LIST_TIMEOUT = 10 * 1000;
+/** 接口请求超时 /ms（哈希分桶查询必须尽快回退，写入类请求可以放宽） */
+const REQUEST_TIMEOUT = { GET: 6 * 1000, POST: 15 * 1000 };
+/** 服务器请求失败后的冷却时间 /ms，冷却期内优先使用其它服务器 */
+const SERVER_COOLDOWN = 60 * 1000;
+/** 服务器列表初始化失败后的重试间隔 /ms */
+const SERVER_INIT_RETRY = 5 * 60 * 1000;
 
 /**
- * 切换是否使用测试环境 API
- * @param useTest true 使用测试环境，false 使用正式环境
+ * 规范化服务器前缀：去除首尾空白，保证以 `/` 结尾。  
+ * 服务器列表保存的是**完整接口前缀**（如 `https://bsb.prts.cc/api/`），
+ * 请求时直接拼接接口路径（如 `skipSegments/abcd`）。
+ * @param address 服务器地址
  */
-export function setBSBUseTestEnvironment(useTest: boolean) {
-	currentBServers = useTest ? BSB_TEST_SERVERS : BSB_SERVERS;
+export function normalizeBSBServer(address: string) {
+	const trimmed = typeof address === 'string' ? address.trim() : '';
+	if (!trimmed) return '';
+	return trimmed.replace(/\/+$/, '') + '/';
 }
 
-/** 哈希前缀查询缓存：prefix -> { data, timestamp } */
-const prefixCache = new Map<string, { data: SBSegmentBucket[]; timestamp: number }>();
-/** 缓存有效期：10 分钟 */
-const CACHE_TTL = 10 * 60 * 1000;
+/**
+ * 校验并规范化手动输入的服务器前缀。  
+ * **前缀需要手动输入完整**（含 `https://`，通常也含 `/api/`），不会自动补全接口路径。
+ * @param input 手动输入的地址
+ * @returns 规范化后的前缀，无效时为空字符串
+ */
+export function validateBSBServer(input: string) {
+	const value = normalizeBSBServer(input);
+	if (!value) return '';
+	if (value.length > 2048) return '';
+	try {
+		const url = new URL(value);
+		if (url.protocol !== 'https:' && url.protocol !== 'http:') return '';
+		if (!url.hostname) return '';
+		if (url.username || url.password) return '';
+		if (url.search || url.hash) return '';
+		return value;
+	} catch {
+		return '';
+	}
+}
+
+/** 服务器列表去重（保留首次出现的顺序） */
+function uniqueServers(list: string[]) {
+	const result: string[] = [];
+	for (const item of list) {
+		const value = normalizeBSBServer(item);
+		if (!value || result.indexOf(value) >= 0) continue;
+		result.push(value);
+	}
+	return result;
+}
+
+/**
+ * 读取用户配置的服务器前缀列表。  
+ * 未配置时返回空数组（请求时会回退到内置服务器），以便管理界面如实展示配置状态。
+ */
+export function bsbGetServers() {
+	const list = user.userStatus?.bsb?.servers;
+	return Array.isArray(list)
+		? uniqueServers(list.filter(d => typeof d === 'string' && !!validateBSBServer(d)))
+		: [];
+}
+
+/** 实际参与请求的服务器列表：未配置时回退到内置服务器 */
+function bsbEffectiveServers() {
+	const servers = bsbGetServers();
+	return servers.length ? servers : [BSB_BUILTIN_SERVER];
+}
+
+/**
+ * 写入服务器列表。手动修改后即视为“已配置”，不再自动从社区列表覆盖。
+ * @param servers 服务器前缀列表
+ */
+export function bsbSetServers(servers: string[]) {
+	const status = user.userStatus?.bsb;
+	if (!status) return;
+	status.servers = uniqueServers(servers.filter(d => !!validateBSBServer(d)));
+	status.serversInitialized = true;
+	// 服务器变了，旧的片段缓存不能再复用
+	videoCache.clear();
+	prefixFetched.clear();
+	inflightBuckets.clear();
+	cacheEpoch++;
+	cacheLoadPromise = Promise.resolve();
+	persistTimer && clearTimeout(persistTimer);
+	persistTimer = undefined;
+	persistPromise = persistPromise.then(() => clearBSBCache());
+	serverCooldown.clear();
+}
+
+/** 拉取社区维护的服务器列表，返回补全 `/api/` 后的完整前缀 */
+export async function bsbFetchCommunityServers() {
+	const response = await withTimeout(
+		GM.fetch(BSB_SERVER_LIST_URL, {
+			method: 'GET',
+			headers: { 'cache-control': 'no-cache' }
+		}, true),
+		SERVER_LIST_TIMEOUT,
+		'获取服务器列表超时'
+	);
+	if (!response.ok) throw new Error(`HTTP ${response.status}`);
+	const data = await response.json() as { servers?: { url?: unknown }[] } | { url?: unknown }[];
+	const entries: unknown[] = Array.isArray(data) ? data : (Array.isArray(data?.servers) ? data.servers : []);
+	const servers = entries.map(d => {
+		const raw = d && typeof d === 'object' && typeof (<{ url?: unknown }>d).url === 'string'
+			? <string>(<{ url: string }>d).url
+			: '';
+		if (!raw) return '';
+		try {
+			const url = new URL(raw);
+			if (url.protocol !== 'https:' && url.protocol !== 'http:') return '';
+			// 列表下发的是站点根地址，接口前缀统一补 `/api/`
+			const base = url.origin + url.pathname.replace(/\/+$/, '');
+			return validateBSBServer(`${base}/api/`);
+		} catch {
+			return '';
+		}
+	}).filter(d => !!d);
+	const result = uniqueServers(servers);
+	if (!result.length) throw new Error('服务器列表为空');
+	return result;
+}
+
+/** 是否正在进行首次服务器列表初始化 */
+let serverInitPromise: Promise<void> | undefined;
+/** 上次初始化失败的时间戳 */
+let serverInitFailedAt = 0;
+
+/**
+ * 首次运行（或尚未配置服务器）时，从社区列表拉取可用服务器。  
+ * 内置服务器始终排在首位；拉取失败时本次使用内置服务器，稍后重试。
+ */
+export function bsbEnsureServers() {
+	if (serverInitPromise) return serverInitPromise;
+	const status = user.userStatus?.bsb;
+	if (!status || status.serversInitialized) return Promise.resolve();
+	// 用户已经手动配置过：标记为已初始化，不要被社区列表覆盖
+	if (bsbGetServers().length) {
+		status.serversInitialized = true;
+		return Promise.resolve();
+	}
+	if (Date.now() - serverInitFailedAt < SERVER_INIT_RETRY) return Promise.resolve();
+	serverInitPromise = (async () => {
+		try {
+			const fetched = await bsbFetchCommunityServers();
+			// 拉取期间用户可能已手动配置：保留用户配置，不要覆盖
+			if (user.userStatus?.bsb?.serversInitialized && bsbGetServers().length) return;
+			bsbSetServers([BSB_BUILTIN_SERVER, ...fetched]);
+			status.serversUpdatedAt = Date.now();
+			debug('空降助手：已获取社区服务器列表', fetched.length, '个');
+		} catch (e) {
+			serverInitFailedAt = Date.now();
+			debug.error('空降助手：获取社区服务器列表失败，本次使用内置服务器', e);
+		} finally {
+			serverInitPromise = undefined;
+		}
+	})();
+	return serverInitPromise;
+}
+
+/**
+ * 从社区列表获取新服务器并追加到现有列表（保留用户手动添加的服务器与顺序）。  
+ * @returns 新增数量与当前总数
+ */
+export async function bsbRefreshServers() {
+	const fetched = await bsbFetchCommunityServers();
+	const current = bsbGetServers();
+	const merged = uniqueServers([...current, ...fetched]);
+	bsbSetServers(merged);
+	if (user.userStatus?.bsb) user.userStatus.bsb.serversUpdatedAt = Date.now();
+	return { added: merged.length - current.length, total: merged.length };
+}
+
+/** 服务器失败冷却：地址 -> 可再次尝试的时间戳 */
+const serverCooldown = new Map<string, number>();
+
+/** 按“可用优先、冷却中的排到末尾”排序，保证回退顺序稳定 */
+function orderedServers() {
+	const now = Date.now();
+	const servers = bsbEffectiveServers();
+	const ready = servers.filter(d => (serverCooldown.get(d) ?? 0) <= now);
+	const cooling = servers.filter(d => (serverCooldown.get(d) ?? 0) > now);
+	return ready.concat(cooling);
+}
+
+/** 标记服务器暂时不可用 */
+function markServerFailure(server: string) {
+	serverCooldown.set(server, Date.now() + SERVER_COOLDOWN);
+}
+
+/** 为 Promise 添加超时，避免某个不可用服务器拖住整条回退链 */
+function withTimeout<T>(promise: Promise<T>, timeout: number, message: string) {
+	return new Promise<T>((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error(message)), timeout);
+		promise.then(
+			value => {
+				clearTimeout(timer);
+				resolve(value);
+			},
+			error => {
+				clearTimeout(timer);
+				reject(error);
+			}
+		);
+	});
+}
+
+/**
+ * 视频片段缓存：videoID -> { segments, timestamp }。  
+ * 服务器按哈希前缀返回的桶里通常包含**多个视频**，因此把桶内所有视频都按 videoID 缓存，  
+ * 后续访问同桶内的其它视频时可直接命中，无需再次请求该前缀。
+ */
+const videoCache = new Map<string, { segments: SBTime[]; timestamp: number }>();
+/** 有片段数据的缓存有效期：1 小时 */
+const VIDEO_CACHE_TTL = 60 * 60 * 1000;
+/** 无片段数据的缓存有效期：10 分钟（避免把服务器临时故障缓存太久） */
+const EMPTY_CACHE_TTL = 10 * 60 * 1000;
+/** 缓存条目上限，超出后清理过期项并按插入顺序淘汰 */
+const VIDEO_CACHE_LIMIT = 3000;
+/**
+ * 已请求过的哈希前缀 -> 请求时间戳。  
+ * 桶里没返回的视频说明当时没有数据，短时间内不必为同前缀的其它视频再请求一次。
+ */
+const prefixFetched = new Map<string, number>();
+/** 前缀标记有效期：比视频缓存短，避免新提交的数据被压制太久 */
+const PREFIX_FETCH_TTL = 10 * 60 * 1000;
+/** 缓存是否已从持久化存储加载 */
+let cacheLoadPromise: Promise<void> | undefined;
+/** 缓存代际：清空缓存时递增，用于丢弃仍在途的旧加载/写入结果 */
+let cacheEpoch = 0;
+/** 持久化写入防抖定时器 */
+let persistTimer: number | undefined;
+/** 串行化持久化写入，避免旧数据覆盖新数据 */
+let persistPromise: Promise<void> = Promise.resolve();
+
+/** 缓存条目对应的有效期 */
+function cacheTtl(segments: SBTime[]) {
+	return segments.length ? VIDEO_CACHE_TTL : EMPTY_CACHE_TTL;
+}
+
+/** 清理过期项并限制缓存总量 */
+function trimVideoCache(now = Date.now()) {
+	if (videoCache.size <= VIDEO_CACHE_LIMIT) return;
+	videoCache.forEach((value, key) => {
+		now - value.timestamp >= cacheTtl(value.segments) && videoCache.delete(key);
+	});
+	while (videoCache.size > VIDEO_CACHE_LIMIT) {
+		const key = videoCache.keys().next().value;
+		if (key === undefined) break;
+		videoCache.delete(key);
+	}
+}
+
+/** 从持久化存储恢复缓存（只执行一次） */
+function ensureVideoCacheLoaded() {
+	if (!cacheLoadPromise) {
+		const epoch = cacheEpoch;
+		cacheLoadPromise = loadBSBCache().then(entries => {
+			// 加载期间服务器列表可能已变动并清空缓存，旧数据直接丢弃
+			if (epoch !== cacheEpoch) return;
+			const now = Date.now();
+			entries.forEach(d => {
+				const ttl = cacheTtl(d.segments);
+				if (d.expired <= now) return;
+				// 存储里只有过期时间，按有效期反推写入时间
+				videoCache.set(d.videoID, { segments: d.segments, timestamp: d.expired - ttl });
+			});
+			trimVideoCache(now);
+		});
+	}
+	return cacheLoadPromise;
+}
+
+/** 把当前内存缓存写入持久化存储（防抖，避免批量查询时频繁写） */
+function schedulePersist() {
+	persistTimer && clearTimeout(persistTimer);
+	persistTimer = setTimeout(() => {
+		persistTimer = undefined;
+		persistVideoCache();
+	}, 500);
+}
+
+/** 立即写入持久化存储 */
+function persistVideoCache() {
+	const now = Date.now();
+	const entries: BSBCacheEntry[] = [];
+	videoCache.forEach((value, key) => {
+		const expired = value.timestamp + cacheTtl(value.segments);
+		if (expired <= now) {
+			videoCache.delete(key);
+			return;
+		}
+		entries.push({ videoID: key, segments: value.segments, expired });
+	});
+	persistPromise = persistPromise.then(() => saveBSBCache(entries));
+}
+
+/** 读取视频缓存，未命中或已过期时返回 `undefined` */
+function readVideoCache(videoID: string) {
+	const cached = videoCache.get(videoID);
+	if (!cached) return undefined;
+	if (Date.now() - cached.timestamp >= cacheTtl(cached.segments)) {
+		videoCache.delete(videoID);
+		return undefined;
+	}
+	return cached.segments;
+}
+
+/** 写入视频缓存，顺带清理过期项并限制缓存总量 */
+function writeVideoCache(entries: { videoID: string; segments: SBTime[] }[]) {
+	if (!entries.length) return;
+	const now = Date.now();
+	entries.forEach(d => {
+		// 先删除再写入，保证 Map 的插入顺序即为最近使用顺序，淘汰时优先丢弃最旧的
+		videoCache.delete(d.videoID);
+		videoCache.set(d.videoID, { segments: d.segments, timestamp: now });
+	});
+	trimVideoCache(now);
+	schedulePersist();
+}
+
+/** 立即把防抖中的缓存写入存储 */
+function flushPersist() {
+	if (persistTimer === undefined) return;
+	clearTimeout(persistTimer);
+	persistTimer = undefined;
+	persistVideoCache();
+}
+
+// 页面隐藏/关闭前尽量把还没落盘的缓存写入存储
+if (typeof window !== 'undefined') {
+	window.addEventListener('pagehide', flushPersist);
+	if (typeof document !== 'undefined') {
+		document.addEventListener('visibilitychange', () => {
+			document.visibilityState === 'hidden' && flushPersist();
+		});
+	}
+}
 
 /** 空降助手分类表 */
 export const BSB_CATEGORIES: SBCategoryConfig[] = [
@@ -143,39 +470,44 @@ export async function bsbRequest<T>(type: 'GET' | 'POST', endpoint: string, data
 	};
 	const requestHeaders = { ...defaultHeaders, ...headers, ...(data && type !== 'GET' ? { 'Content-Type': 'application/json' } : {}) };
 
-	const isSkipSegmentsGet = type === 'GET' && endpoint.startsWith('/api/skipSegments/');
-	const cacheKey = isSkipSegmentsGet ? endpoint : null;
-	if (cacheKey && prefixCache.has(cacheKey)) {
-		const cached = prefixCache.get(cacheKey)!;
-		if (Date.now() - cached.timestamp < CACHE_TTL) {
-			return { data: <T>cached.data, status: 200 };
-		}
-	}
+	// 首次运行/未配置时先补齐服务器列表（失败也不影响本次使用内置服务器）
+	await bsbEnsureServers();
 
 	let notFound = false;
-	for (const server of currentBServers) {
+	const servers = orderedServers();
+	const timeout = type === 'GET' ? REQUEST_TIMEOUT.GET : REQUEST_TIMEOUT.POST;
+	for (const server of servers) {
 		try {
 			let url = server + endpoint;
 			if (type === 'GET') {
 				url = objUrl(url, <any>data ?? {});
 			}
 			// 使用 GM.fetch(sw=true) 走后台脚本，避免页面 fetch 被 hook
-			const response = await _.fetch(url, {
-				method: type,
-				headers: requestHeaders,
-				body: data && type !== 'GET' ? JSON.stringify(data) : undefined
-			}, true); // sw=true 走后台脚本发请求
+			const response = await withTimeout(
+				GM.fetch(url, {
+					method: type,
+					headers: requestHeaders,
+					body: data && type !== 'GET' ? JSON.stringify(data) : undefined
+				}, true), // sw=true 走后台脚本发请求
+				timeout,
+				`${server} 请求超时`
+			);
 			if (response.status === 404) {
+				// 404 表示该前缀没有片段数据，属于正常响应而非服务器故障，无需继续回退
 				notFound = true;
+				break;
+			}
+			if (!response.ok) {
+				// 5xx/403/429 视为服务器暂时不可用，冷却期内优先使用其它服务器
+				if (response.status >= 500 || response.status === 403 || response.status === 429) markServerFailure(server);
 				continue;
 			}
-			if (!response.ok) continue;
 			const resultData = await response.json();
-			if (cacheKey) {
-				prefixCache.set(cacheKey, { data: resultData, timestamp: Date.now() });
-			}
+			serverCooldown.delete(server);
 			return { data: <T>resultData, status: response.status };
-		} catch {
+		} catch (e) {
+			markServerFailure(server);
+			debug.debug('空降助手：服务器请求失败，尝试下一个', server, e);
 			// 尝试下一个服务器
 		}
 	}
@@ -183,19 +515,153 @@ export async function bsbRequest<T>(type: 'GET' | 'POST', endpoint: string, data
 }
 
 /**
- * 获取稿件的空降片段
- * @param bvid 稿件 bvid
- * @param ignoreCache 跳过服务器缓存（仅追加请求头，**不能带查询参数**，服务器会拒绝未知参数）
- * @returns 片段数据桶列表，无数据时为空数组
+ * 拉取哈希前缀桶，并把桶内所有视频写入视频缓存。  
+ * 服务器对 `<前缀>/skipSegments/<prefix>` 不接受任何查询参数，忽略缓存只能靠请求头。
+ * @param prefix 4 位哈希前缀
+ * @param noCache 是否要求服务器忽略缓存
  */
-export async function bsbGetSegments(bvid: string, ignoreCache = false) {
-	const prefix = await bsbHashPrefix(bvid);
-	// 服务器对 /api/skipSegments/<prefix> 不接受任何查询参数，忽略缓存只能靠请求头
-	const response = await bsbRequest<SBSegmentBucket[]>('GET', `/api/skipSegments/${prefix}`, undefined, ignoreCache ? {
+async function bsbFetchBuckets(prefix: string, noCache = false) {
+	const epoch = cacheEpoch;
+	const response = await bsbRequest<SBSegmentBucket[]>('GET', `skipSegments/${prefix}`, undefined, noCache ? {
 		'X-SKIP-CACHE': '1',
 		'cache-control': 'no-cache'
 	} : undefined);
-	return response.data ?? [];
+	// 服务器异常时可能下发非数组（如错误 JSON），统一按空桶处理，避免后续 find/forEach 抛错
+	const buckets = Array.isArray(response.data) ? response.data : [];
+	// 200/404 都是有效响应；-1 表示所有服务器都失败，不能写入缓存
+	const ok = response.status === 200 || response.status === 404;
+	// 请求期间服务器列表被修改：本次响应可能来自旧服务器，不写入缓存
+	if (ok && epoch !== cacheEpoch) return { buckets, status: response.status, ok: false };
+	if (ok) prefixFetched.set(prefix, Date.now());
+	if (ok && buckets.length) {
+		writeVideoCache(buckets
+			.filter(d => d && typeof d.videoID === 'string')
+			.map(d => ({ videoID: d.videoID, segments: Array.isArray(d.segments) ? d.segments : [] })));
+	}
+	return { buckets, status: response.status, ok };
+}
+
+/** 正在请求中的哈希前缀，避免同一前缀并发重复请求 */
+const inflightBuckets = new Map<string, ReturnType<typeof bsbFetchBuckets>>();
+
+/**
+ * 带并发去重的桶请求。  
+ * 同一前缀在页面内只会真正发起一次请求，其余调用共享结果；`noCache` 请求不参与去重。
+ */
+function fetchBuckets(prefix: string, noCache = false) {
+	if (noCache) return bsbFetchBuckets(prefix, true);
+	const pending = inflightBuckets.get(prefix);
+	if (pending) return pending;
+	const request = bsbFetchBuckets(prefix);
+	inflightBuckets.set(prefix, request);
+	const cleanup = () => {
+		if (inflightBuckets.get(prefix) === request) inflightBuckets.delete(prefix);
+	};
+	request.then(cleanup, cleanup);
+	return request;
+}
+
+/**
+ * 获取稿件的空降片段。  
+ * 优先命中按 videoID 建立的缓存；未命中时请求一次哈希前缀桶，  
+ * 并把桶内所有视频一并缓存，供后续访问同桶视频时复用。
+ * @param bvid 稿件 bvid
+ * @param ignoreCache 跳过本地缓存并请求服务器忽略缓存
+ * @returns 片段列表与请求状态（`-1` 表示所有服务器都失败）
+ */
+export async function bsbGetSegments(bvid: string, ignoreCache = false) {
+	await ensureVideoCacheLoaded();
+	if (!ignoreCache) {
+		const cached = readVideoCache(bvid);
+		if (cached) return { segments: cached, status: 200 };
+	}
+	const prefix = await bsbHashPrefix(bvid);
+	if (!ignoreCache) {
+		// 该前缀刚请求过：桶里没有这个视频，说明当时没有数据，不必重复请求
+		const fetchedAt = prefixFetched.get(prefix);
+		if (fetchedAt && Date.now() - fetchedAt < PREFIX_FETCH_TTL) {
+			const segments: SBTime[] = [];
+			writeVideoCache([{ videoID: bvid, segments }]);
+			return { segments, status: 200 };
+		}
+	}
+	const epoch = cacheEpoch;
+	const { buckets, status, ok } = await fetchBuckets(prefix, ignoreCache);
+	const bucket = buckets.find(d => d.videoID === bvid);
+	const segments = bucket && Array.isArray(bucket.segments) ? bucket.segments : [];
+	// 该视频在本桶中无数据（或 404）时也缓存空结果，避免短时间内重复请求
+	ok && epoch === cacheEpoch && writeVideoCache([{ videoID: bvid, segments }]);
+	return { segments, status };
+}
+
+/**
+ * 批量获取多个稿件的空降片段，按 videoID 缓存并合并同前缀请求。  
+ * 返回 Map 只包含**成功获取**的稿件；请求失败的稿件不返回，以便调用方下次重试。
+ * @param bvids 稿件 bvid 列表
+ */
+export async function bsbGetSegmentsBatch(bvids: string[]) {
+	const result = new Map<string, SBTime[]>();
+	if (!bvids.length) return result;
+	await ensureVideoCacheLoaded();
+	const missing: string[] = [];
+	for (const bvid of bvids) {
+		const cached = readVideoCache(bvid);
+		if (cached) result.set(bvid, cached);
+		else missing.push(bvid);
+	}
+	if (!missing.length) return result;
+	// 按哈希前缀分组，同组只需请求一次
+	const groups = new Map<string, string[]>();
+	for (const bvid of missing) {
+		const prefix = await bsbHashPrefix(bvid);
+		const fetchedAt = prefixFetched.get(prefix);
+		if (fetchedAt && Date.now() - fetchedAt < PREFIX_FETCH_TTL) {
+			const segments: SBTime[] = [];
+			result.set(bvid, segments);
+			writeVideoCache([{ videoID: bvid, segments }]);
+			continue;
+		}
+		const group = groups.get(prefix) ?? [];
+		group.push(bvid);
+		groups.set(prefix, group);
+	}
+	debug('空降助手：查询推荐视频', bvids.length, '个稿件（缓存命中', bvids.length - missing.length, '）', groups.size, '个分桶');
+	const entries = Array.from(groups.entries());
+	const concurrency = 4;
+	for (let i = 0; i < entries.length; i += concurrency) {
+		await Promise.all(entries.slice(i, i + concurrency).map(async ([prefix, groupBvids]) => {
+			try {
+				const { buckets, ok } = await fetchBuckets(prefix);
+				// 所有服务器都失败：不返回结果也不写缓存，交给下次扫描重试
+				if (!ok) return;
+				const found = new Map<string, SBTime[]>();
+				buckets.forEach(d => found.set(d.videoID, Array.isArray(d.segments) ? d.segments : []));
+				const empty: { videoID: string; segments: SBTime[] }[] = [];
+				for (const bvid of groupBvids) {
+					const segments = found.get(bvid) ?? [];
+					result.set(bvid, segments);
+					// 桶内确实没有该视频时才缓存空结果
+					!found.has(bvid) && empty.push({ videoID: bvid, segments });
+				}
+				empty.length && writeVideoCache(empty);
+			} catch (e) {
+				debug.error('空降助手：查询推荐视频出错', prefix, e);
+			}
+		}));
+	}
+	return result;
+}
+
+/**
+ * 手动刷新某个稿件的视频缓存。  
+ * 提交新片段后调用，保证后续命中缓存时也能看到刚提交的数据。
+ * @param bvid 稿件 bvid
+ * @param segments 该稿件的全部原始片段
+ */
+export async function bsbCacheVideoSegments(bvid: string, segments: SBTime[]) {
+	// 确保先恢复持久化缓存，避免这次写入把存储里其它视频的缓存覆盖掉
+	await ensureVideoCacheLoaded();
+	writeVideoCache([{ videoID: bvid, segments }]);
 }
 
 /** 投票类型 */
@@ -216,7 +682,7 @@ export async function bsbVote(UUID: string, type: BSBVoteType, category?: SBCate
 	const userID = await bsbUserID();
 	const privateUserID = await bsbPrivateUserID();
 	const userIDToSend = privateUserID || userID;
-	const { status } = await bsbRequest('POST', '/api/voteOnSponsorTime', {
+	const { status } = await bsbRequest('POST', 'voteOnSponsorTime', {
 		UUID,
 		userID: userIDToSend,
 		...(category ? { category } : { type })
@@ -234,7 +700,7 @@ export async function bsbVote(UUID: string, type: BSBVoteType, category?: SBCate
  */
 export async function bsbSubmitSegments(bvid: string, cid: string, segments: SBTime[], videoDuration: number) {
 	const privateUserID = await bsbPrivateUserID();
-	const { data, status } = await bsbRequest<SBTime[]>('POST', '/api/skipSegments', {
+	const { data, status } = await bsbRequest<SBTime[]>('POST', 'skipSegments', {
 		videoID: bvid,
 		cid,
 		userID: privateUserID || await bsbUserID(),
@@ -252,7 +718,7 @@ export async function bsbSubmitSegments(bvid: string, cid: string, segments: SBT
 
 /** 记录一次完整跳过，用于服务器统计 */
 export async function bsbViewedVideoSponsorTime(UUID: string) {
-	await bsbRequest('POST', '/api/viewedVideoSponsorTime', { UUID });
+	await bsbRequest('POST', 'viewedVideoSponsorTime', { UUID });
 }
 
 /**
@@ -262,7 +728,6 @@ export async function bsbViewedVideoSponsorTime(UUID: string) {
  * - >= 30 字符：直接传原值
  */
 async function bsbPrivateUserID() {
-	const { user } = await import('../core/user');
 	const privateId = user.userStatus?.bsb?.privateId || '';
 	if (!privateId) return '';
 	if (privateId.length < 30) {

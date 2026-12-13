@@ -53,6 +53,26 @@ function handle(ev: Event) {
 			}
 			break;
 		}
+		case 'getSessionValue': {
+			// 会话存储由后台代理（内容脚本无权直接访问 chrome.storage.session）
+			chrome.runtime.sendMessage({
+				$type: 'getSessionValue',
+				data: detail.data
+			}).then(data => {
+				if (data.err) { throw data.err }
+				dispatchCustomEvent(mutex, { data: data.data });
+			}).catch(e => {
+				dispatchCustomEvent(mutex, { data: e, reject: true });
+			});
+			break;
+		}
+		case 'setSessionValue': {
+			chrome.runtime.sendMessage({
+				$type: 'setSessionValue',
+				data: detail.data
+			}).catch(() => { });
+			break;
+		}
 		case 'deleteValue': {
 			chrome.storage.local.remove(detail.data.key).catch(() => { });
 			break;

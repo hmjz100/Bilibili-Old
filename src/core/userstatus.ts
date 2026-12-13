@@ -192,8 +192,12 @@ export const userStatus = {
 		notice: true,
 		/** 在视频卡片上显示空降标识 */
 		cardBadge: true,
-		/** 使用测试环境 API（每天 5:00 从正式环境同步数据） */
-		testEnvironment: false,
+		/** 服务器地址列表（完整 API 前缀，如 `https://bsb.prts.cc/api/`），按顺序自动回退 */
+		servers: <string[]>[],
+		/** 是否已完成服务器列表初始化（首次运行会从社区列表拉取） */
+		serversInitialized: false,
+		/** 服务器列表最近一次更新时间戳 */
+		serversUpdatedAt: 0,
 		/** 分类行为设定：分类名 -> 行为（-1 禁用 0 仅展示 1 手动跳过 2 自动跳过） */
 		category: <Record<string, number>>{},
 		/** 用户私人 ID（用于 API 请求，留空则不传） */
