@@ -16,7 +16,7 @@ importers:
         version: file:userjs
       fflate:
         specifier: '*'
-        version: 0.8.3
+        version: 0.8.4
       jsbi:
         specifier: ^4.3.2
         version: 4.3.2
@@ -404,8 +404,8 @@ packages:
     engines: {node: '>=18'}
     hasBin: true
 
-  fflate@0.8.3:
-    resolution: {integrity: sha512-tbZNuJrLwGUp3zshBtdy4W+ORxZuIh8a5ilyIEQDC5rY1f3U20JMry0Ll3WBzU58EZKsEuJFXhb5gwv8CsPvgA==}
+  fflate@0.8.4:
+    resolution: {integrity: sha512-31zLjOeUJqsPvFbeH42HtJbWsD1yuoqmx8qkBr34rC7FbWbN8R8wdFydoXLcT2zM+LjOdXZxUQ6e7lcub5vuoQ==}
 
   fs-extra@11.4.1:
     resolution: {integrity: sha512-KYAb4c9BJQI6QqGKthV68OHe0badztdXJWKo0WtBA9IuCFPTKvE5ZdUBglP833aMjhaSPNO4A5j/EkzZtGlKjA==}
@@ -716,7 +716,7 @@ snapshots:
       '@esbuild/win32-ia32': 0.28.2
       '@esbuild/win32-x64': 0.28.2
 
-  fflate@0.8.3: {}
+  fflate@0.8.4: {}
 
   fs-extra@11.4.1:
     dependencies:
