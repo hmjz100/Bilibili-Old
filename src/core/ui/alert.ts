@@ -19,7 +19,7 @@ export function alert(msg: string | string[], title?: string, buttons?: IButton[
     popup.innerHTML = `<div style="text-align: center;font-size: 16px;font-weight: bold;margin-bottom: 10px;">
     <span>${title || "Bilibili Old"}</span>
 </div>
-<div><div style="padding-block: 10px;padding-inline: 15px;">${msg}</div></div>`;
+<div style="min-width: 0; max-width: 100%;"><div style="padding-block: 10px;padding-inline: 15px;max-width: 100%;box-sizing: border-box;white-space: normal;overflow-wrap: anywhere;word-break: break-word;line-height: 1.6;">${msg}</div></div>`;
     if (buttons) {
         addElement('hr', { style: 'width: 100%;opacity: .3;' }, popup);
         const div = addElement('div', { style: 'display: flex;align-items: center;justify-content: space-around;' }, popup);

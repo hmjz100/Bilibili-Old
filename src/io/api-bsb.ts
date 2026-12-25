@@ -1,8 +1,8 @@
-import { objUrl } from "../utils/format/url";
 import { SBCategory, SBCategoryConfig, SBCategoryOption, SBSegmentBucket, SBActionType, SBTime } from "./api-sponsorblock";
 import { user } from "../core/user";
 import { debug } from "../utils/debug";
 import { BSBCacheEntry, clearBSBCache, loadBSBCache, saveBSBCache } from "./bsb-cache";
+import md5 from "md5";
 
 /** 内置服务器（完整接口前缀，请求时直接拼接接口路径） */
 export const BSB_BUILTIN_SERVER = 'https://bsb.prts.cc/api/';
@@ -460,8 +460,10 @@ export async function bsbHashPrefix(videoID: string) {
  * @param endpoint 接口路径
  * @param data GET 时作为查询参数，其他方法作为 JSON 请求体
  * @param headers 附加请求头，用于忽略服务器缓存等场景
+ * @param query 附带到 URL 上的查询参数（部分 POST 接口只接受 URL 参数，如 setUsername）
+ * @param stopOnNotFound 404 时是否直接停止回退（片段哈希桶的 404 表示“没有数据”）
  */
-export async function bsbRequest<T>(type: 'GET' | 'POST', endpoint: string, data?: Record<string, any>, headers?: Record<string, string>): Promise<BSBResponse<T>> {
+export async function bsbRequest<T>(type: 'GET' | 'POST', endpoint: string, data?: Record<string, any>, headers?: Record<string, string>, query?: Record<string, any>, stopOnNotFound = true): Promise<BSBResponse<T>> {
 	// 内部请求头：设置 Origin、Referer、扩展版本
 	const defaultHeaders: Record<string, string> = {
 		'Origin': 'https://github.com/hmjz100/Bilibili-Old',
@@ -474,13 +476,17 @@ export async function bsbRequest<T>(type: 'GET' | 'POST', endpoint: string, data
 	await bsbEnsureServers();
 
 	let notFound = false;
+	/** 记录最后一个“业务性”失败状态（400/405 等），所有服务器都失败时返回它而不是 -1 */
+	let lastStatus = -1;
 	const servers = orderedServers();
 	const timeout = type === 'GET' ? REQUEST_TIMEOUT.GET : REQUEST_TIMEOUT.POST;
 	for (const server of servers) {
 		try {
 			let url = server + endpoint;
 			if (type === 'GET') {
-				url = objUrl(url, <any>data ?? {});
+				url = appendQuery(url, data);
+			} else if (query) {
+				url = appendQuery(url, query);
 			}
 			// 使用 GM.fetch(sw=true) 走后台脚本，避免页面 fetch 被 hook
 			const response = await withTimeout(
@@ -494,15 +500,30 @@ export async function bsbRequest<T>(type: 'GET' | 'POST', endpoint: string, data
 			);
 			if (response.status === 404) {
 				// 404 表示该前缀没有片段数据，属于正常响应而非服务器故障，无需继续回退
-				notFound = true;
-				break;
+				if (stopOnNotFound) {
+					notFound = true;
+					break;
+				}
+				// 用户相关接口的 404 可能只是该镜像没有这个接口，继续尝试其它服务器
+				lastStatus = 404;
+				continue;
 			}
 			if (!response.ok) {
 				// 5xx/403/429 视为服务器暂时不可用，冷却期内优先使用其它服务器
 				if (response.status >= 500 || response.status === 403 || response.status === 429) markServerFailure(server);
+				else lastStatus = response.status;
 				continue;
 			}
-			const resultData = await response.json();
+			// 部分接口（如 voteOnSponsorTime、setUsername）成功时返回空响应或纯文本，不能直接 response.json()
+			const text = await response.text();
+			let resultData: unknown = null;
+			if (text) {
+				try {
+					resultData = JSON.parse(text);
+				} catch {
+					resultData = text;
+				}
+			}
 			serverCooldown.delete(server);
 			return { data: <T>resultData, status: response.status };
 		} catch (e) {
@@ -511,7 +532,16 @@ export async function bsbRequest<T>(type: 'GET' | 'POST', endpoint: string, data
 			// 尝试下一个服务器
 		}
 	}
-	return { data: null, status: notFound ? 404 : -1 };
+	return { data: null, status: notFound ? 404 : lastStatus };
+}
+
+/** 把查询参数编码后拼接到 URL 上（键值均做 URL 编码） */
+function appendQuery(url: string, query?: Record<string, any>) {
+	if (!query) return url;
+	const params = Object.entries(query)
+		.filter(([, value]) => value !== undefined && value !== null)
+		.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`);
+	return params.length ? `${url}${url.includes('?') ? '&' : '?'}${params.join('&')}` : url;
 }
 
 /**
@@ -679,12 +709,10 @@ export enum BSBVoteType {
  * @param category 分类投票时传入新的分类
  */
 export async function bsbVote(UUID: string, type: BSBVoteType, category?: SBCategory) {
-	const userID = await bsbUserID();
-	const privateUserID = await bsbPrivateUserID();
-	const userIDToSend = privateUserID || userID;
+	const userID = bsbGetPrivateUserID() || await bsbUserID();
 	const { status } = await bsbRequest('POST', 'voteOnSponsorTime', {
 		UUID,
-		userID: userIDToSend,
+		userID,
 		...(category ? { category } : { type })
 	});
 	return status;
@@ -699,11 +727,11 @@ export async function bsbVote(UUID: string, type: BSBVoteType, category?: SBCate
  * @returns 服务器返回的片段（带正式 UUID）
  */
 export async function bsbSubmitSegments(bvid: string, cid: string, segments: SBTime[], videoDuration: number) {
-	const privateUserID = await bsbPrivateUserID();
+	const userID = bsbGetPrivateUserID() || await bsbUserID();
 	const { data, status } = await bsbRequest<SBTime[]>('POST', 'skipSegments', {
 		videoID: bvid,
 		cid,
-		userID: privateUserID || await bsbUserID(),
+		userID,
 		// 只提交服务器需要的字段，避免本地草稿的 UUID/来源等字段干扰服务器
 		segments: segments.map(d => ({
 			segment: [d.segment[0], d.segment[1]],
@@ -722,25 +750,111 @@ export async function bsbViewedVideoSponsorTime(UUID: string) {
 }
 
 /**
- * 获取用户私人 ID 并计算要发送给 API 的 userID
- * - 留空：不传 userID
- * - < 30 字符：计算 MD5 得到 32 位后传给服务器
- * - >= 30 字符：直接传原值
+ * 用户信息（GET /api/userInfo 的默认字段）
  */
-async function bsbPrivateUserID() {
-	const privateId = user.userStatus?.bsb?.privateId || '';
-	if (!privateId) return '';
-	if (privateId.length < 30) {
-		// 计算 MD5
-		const md5 = await import('md5');
-		return md5.default(privateId);
+export interface BSBUserInfo {
+	/** 公开用户 ID（由私人 ID 经过 5000 次 SHA-256 得到） */
+	userID: string;
+	userName: string;
+	minutesSaved: number;
+	segmentCount: number;
+	ignoredSegmentCount: number;
+	viewCount: number;
+	ignoredViewCount: number;
+	warnings: number;
+	reputation: number;
+	vip: number | boolean;
+	lastSegmentID?: string;
+}
+
+/**
+ * 把用户填写的私人 ID 规范化为实际用于 API 的本地 userID。  
+ * 沿用原有逻辑：留空则生成一个新的私人 ID；< 30 字符时计算小写 MD5（32 位）；>= 30 字符时直接使用原值。  
+ * 转换只在请求与计算公开 ID 时进行，不替换用户保存的输入。
+ */
+export function bsbNormalizePrivateID(privateId: string) {
+	const value = privateId || '';
+	if (!value) return '';
+	return value.length < 30 ? md5(value).toLowerCase() : value;
+}
+
+/**
+ * 获取用于 API 请求的私人 userID（经过 {@link bsbNormalizePrivateID} 规范化）。  
+ * 这是服务器接口 `userID` 参数实际收到的值，也是计算公开 ID 的输入。
+ */
+export function bsbGetPrivateUserID() {
+	return bsbNormalizePrivateID(user.userStatus?.bsb?.privateId || '');
+}
+
+/** 生成 32 位随机私人 ID（字母数字），用于私人 ID 留空时填充 */
+export function bsbGeneratePrivateID() {
+	const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+	const bytes = crypto.getRandomValues(new Uint8Array(32));
+	return Array.from(bytes, d => chars[d % chars.length]).join('');
+}
+
+/** 私人 ID -> 公开 ID 的计算缓存，避免设置面板反复执行 5000 次 SHA-256 */
+const publicIdCache = new Map<string, Promise<string>>();
+
+/**
+ * 根据私人 ID 计算公开 ID：连续进行 5000 次 SHA-256（十六进制小写）。  
+ * 与 SponsorBlock 服务端 `getHash` / 上游扩展的算法一致；公开 ID 不可修改。
+ */
+export function bsbGetPublicUserID(privateId: string): Promise<string> {
+	if (!privateId) return Promise.resolve('');
+	const cached = publicIdCache.get(privateId);
+	if (cached) return cached;
+	const task = (async () => {
+		let hash = privateId;
+		for (let i = 0; i < 5000; i++) hash = await sha256Hex(hash);
+		return hash;
+	})();
+	publicIdCache.set(privateId, task);
+	task.catch(() => publicIdCache.delete(privateId));
+	if (publicIdCache.size > 8) {
+		const oldest = publicIdCache.keys().next().value;
+		oldest !== undefined && publicIdCache.delete(oldest);
 	}
-	return privateId;
+	return task;
+}
+
+/**
+ * 获取当前用户数据（提交片段数、节省时间、观看次数、声望等）。  
+ * 使用私人 userID 请求 `/api/userInfo`，返回公开 ID、用户名与统计数据。
+ */
+export function bsbGetUserInfo() {
+	const userID = bsbGetPrivateUserID();
+	if (!userID) return Promise.resolve({ data: null, status: 400 } as BSBResponse<BSBUserInfo>);
+	return bsbRequest<BSBUserInfo>('GET', 'userInfo', { userID }, undefined, undefined, false);
+}
+
+/** 读取当前用户名（未设置时服务器返回公开 ID） */
+export function bsbGetUsername() {
+	const userID = bsbGetPrivateUserID();
+	if (!userID) return Promise.resolve({ data: null, status: 400 } as BSBResponse<{ userName: string }>);
+	return bsbRequest<{ userName: string }>('GET', 'getUsername', { userID }, undefined, undefined, false);
+}
+
+/**
+ * 修改当前用户名。  
+ * 留空表示恢复默认显示（服务器要求传入公开 ID 才会删除自定义用户名）。  
+ * 服务器对同一用户限制为每分钟修改一次。
+ */
+export async function bsbSetUsername(username: string) {
+	const userID = bsbGetPrivateUserID();
+	if (!userID) return { data: null, status: 400 } as BSBResponse<string>;
+	const name = username.trim();
+	if (name.length > 64) return { data: null, status: 400 } as BSBResponse<string>;
+	// setUsername 只读取 URL 参数，因此通过 query 传递，而不是 JSON 请求体
+	return bsbRequest<string>('POST', 'setUsername', undefined, undefined, {
+		userID,
+		username: name || await bsbGetPublicUserID(userID)
+	}, false);
 }
 
 /**
  * 匿名用户ID，首次访问时生成。  
- * 使用扩展存储（而非页面的 localStorage）保存，避免污染站点存储并保证跨页面一致。
+ * 仅在未设置私人 ID 时作为写入类请求的回退，使用扩展存储保证跨页面一致。
  */
 async function bsbUserID() {
 	const key = 'bsbUserID';

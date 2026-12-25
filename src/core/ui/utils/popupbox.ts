@@ -6,28 +6,39 @@ import svgFork from "../../../svg/fork.svg";
 export class ClickOutRemove {
     /** 已启用监听 */
     private enabled = false;
-    constructor(private target: HTMLElement) {
-        // 阻止事件冒泡
-        target.addEventListener("click", e => e.stopPropagation());
-    }
+    /** 延时挂载 document 监听的定时器 */
+    private timer?: number;
+    constructor(private target: HTMLElement) { }
     /** 移除节点 */
     private remove = () => {
         this.target.remove();
-        // document.removeEventListener("click", this.remove);
+        this.disable();
+    }
+    /**
+     * 点击弹窗外部时移除节点。  
+     * 与【片段列表】窗口一致：用包含关系判断点击是否发生在弹窗内，而不拦截/阻止事件传播。
+     * 这样双击、拖动选中文本等操作不会误触发“点击外部”的逻辑。
+     */
+    private outside = (e: MouseEvent) => {
+        if (this.target.contains(<Node>e.target) || e.composedPath().includes(this.target)) return;
+        this.remove();
     }
     /** 停止监听 */
     disable = () => {
-        if (this.enabled) {
-            document.removeEventListener("click", this.remove);
-            this.enabled = false;
-        }
+        this.enabled = false;
+        this.timer !== undefined && clearTimeout(this.timer);
+        this.timer = undefined;
+        document.removeEventListener("click", this.outside);
         return this;
     }
     /** 开始监听 */
     enable = () => {
-        this.enabled || setTimeout(() => {
-            document.addEventListener("click", this.remove, { once: true });
-            this.enabled = true
+        if (this.enabled) return this;
+        this.enabled = true;
+        this.timer = setTimeout(() => {
+            this.timer = undefined;
+            // 延时期间可能已经被禁用/重新设置
+            this.enabled && document.addEventListener("click", this.outside);
         }, 100);
         return this;
     }

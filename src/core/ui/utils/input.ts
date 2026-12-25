@@ -60,6 +60,8 @@ export interface HTMLInputAttribudeMap {
     width?: number;
     /** 校验输入的正则 **字符串形式** */
     pattern?: string;
+    /** 拼写检查 */
+    spellcheck?: "true" | "false";
 }
 interface Value {
     /** 输入框值 */
@@ -86,6 +88,12 @@ export class InputArea extends HTMLElement implements CustomElementsInterface {
             this.$value = this.$prop.type === 'file' ? this._input.files! : this._input.value;
             this.dispatchEvent(new Event('change'));
         });
+        // B站播放器在 window 上监听按键（气泡阶段），而 Shadow DOM 中的输入框对外只暴露自定义元素宿主，
+        // 播放器无法把宿主识别为 INPUT，导致输入 "m" 等按键被当作播放器快捷键。
+        // 在输入框内拦截按键事件，阻止其冒泡到播放器。
+        ['keydown', 'keyup', 'keypress'].forEach(type => {
+            this._input.addEventListener(type, e => e.stopPropagation());
+        });
     }
     /** input标签属性 */
     get prop() {
@@ -98,6 +106,10 @@ export class InputArea extends HTMLElement implements CustomElementsInterface {
     /** 输入框值 */
     get value() {
         return this.$value;
+    }
+    /** 输入框当前内容（尚未失焦提交时也能拿到最新输入） */
+    get currentValue() {
+        return this.$prop.type === 'file' ? this.$value : this._input.value;
     }
     set value(v) {
         if (this.$value === v) return;

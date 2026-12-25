@@ -1,9 +1,13 @@
-import { apiReply } from "../io/api-reply";
+import { apiReplySubReply, apiReplyWbiMain } from "../io/api-reply-wbi";
 import { AV } from "../utils/av";
+import { uid } from "../utils/conf/uid";
+import { getCookies } from "../utils/cookie";
+import { debug } from "../utils/debug";
 import { addCss, addElement, loadScript } from "../utils/element";
 import { urlObj } from "../utils/format/url";
 import { jsonpHook } from "../utils/hook/node";
 import { biliQuickLogin } from "./quickLogin";
+import { toast } from "./toast";
 import { PreviewImage } from "./ui/preview-image";
 
 /** 评论组件暂存 */
@@ -14,6 +18,264 @@ let loading = false;
 let load = false;
 /** 用于暂存页面事件 */
 let events: Record<string, any> = {};
+
+/** WBI 评论每页条数 */
+const WBI_REPLY_PAGE_SIZE = 20;
+/** 一条评论最多可附加的图片数 */
+const COMMENT_PICTURE_LIMIT = 9;
+/** 评论“图片”按钮图标（来自 https://icones.js.org Iconify 的 lucide:image） */
+const COMMENT_PICTURE_ICON = '<svg class="comment-add-image-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"></rect><circle cx="9" cy="9" r="2"></circle><path d="m21 15l-3.086-3.086a2 2 0 0 0-2.828 0L6 21"></path></svg>';
+/** 评论输入框表情按钮右边的“图片”按钮 */
+const COMMENT_PICTURE_BUTTON = `<div class="comment-add-image" title="添加图片（支持 JPG/PNG/GIF 动图）">${COMMENT_PICTURE_ICON}<span class="text">图片</span></div>`;
+
+/**
+ * 生成热度排序（mode=3）第 page 页的 WBI 游标 offset。  
+ * 该接口返回的 next_offset（如 `CAEiAggC`）base64 解码后是 protobuf `{1: 1, 4: {1: page}}`，  
+ * 可以直接按页码构造，用于数字翻页/跳页，无需逐页请求。
+ */
+function wbiHotPageOffset(page: number) {
+	const varint: number[] = [];
+	let n = page;
+	do {
+		let b = n & 127;
+		n = Math.floor(n / 128);
+		if (n) b |= 128;
+		varint.push(b);
+	} while (n);
+	const inner = [8, ...varint];
+	const bytes = [8, 1, 34, inner.length, ...inner];
+	let binary = '';
+	bytes.forEach(b => binary += String.fromCharCode(b));
+	return btoa(binary);
+}
+
+/** 把 WBI 评论响应整理成旧分页组件需要的数据（补上 page 分页信息） */
+function shapeWbiReplyResponse(res: any, page: number, pageSize: number, actualPage = page) {
+	if (!res || res.code !== 0 || !res.data) return res;
+	const data = res.data;
+	const cursor = data.cursor || {};
+	const total = Number(cursor.all_count ?? data.page?.count ?? 0) || 0;
+	// is_end 提前出现（评论被过滤/删除）时收缩总页数，避免出现许多永远无内容的尾页
+	const count = cursor.is_end ? Math.min(total, actualPage * pageSize) : total;
+	return {
+		...res,
+		data: {
+			...data,
+			top: data.top || {},
+			upper: data.upper || {},
+			page: {
+				acount: total,
+				count,
+				num: actualPage,
+				rt_num: actualPage,
+				size: pageSize
+			}
+		}
+	};
+}
+
+/** 评论图片上传接口返回的图片信息 */
+interface CommentPictureUpload {
+	image_url: string;
+	image_width: number;
+	image_height: number;
+	img_size: number;
+}
+
+/** 评论输入框里待发送的一张图片 */
+interface CommentPictureItem {
+	id: number;
+	file: File;
+	objectUrl: string;
+	status: 'uploading' | 'done' | 'error';
+	data?: CommentPictureUpload;
+}
+
+interface CommentPictureState {
+	items: CommentPictureItem[];
+}
+
+/** 每个评论输入框（.comment-send）对应的待发送图片状态 */
+const commentPictureStates = new WeakMap<Element, CommentPictureState>();
+let commentPictureSeed = 0;
+
+function getCommentPictureState(box: Element) {
+	let state = commentPictureStates.get(box);
+	if (!state) {
+		state = { items: [] };
+		commentPictureStates.set(box, state);
+	}
+	return state;
+}
+
+/** 渲染评论输入框里的图片缩略图/上传状态/移除按钮 */
+function renderCommentPictures(box: Element) {
+	const state = getCommentPictureState(box);
+	const ta = box.querySelector<HTMLTextAreaElement>('textarea');
+	const container = ta?.parentElement;
+	if (!ta || !container) return;
+	let preview = container.querySelector<HTMLElement>('.comment-picture-preview');
+	if (!preview) {
+		preview = document.createElement('div');
+		preview.className = 'comment-picture-preview';
+		ta.insertAdjacentElement('afterend', preview);
+	}
+	preview.innerHTML = '';
+	for (const item of state.items) {
+		const el = document.createElement('div');
+		el.className = 'comment-picture-item' + (item.status === 'uploading' ? ' uploading' : item.status === 'error' ? ' error' : '');
+		el.setAttribute('data-id', String(item.id));
+		const img = document.createElement('img');
+		img.src = item.objectUrl;
+		img.alt = '';
+		el.appendChild(img);
+		if (item.status !== 'done') {
+			const tip = document.createElement('span');
+			tip.className = 'comment-picture-tip';
+			tip.textContent = item.status === 'uploading' ? '上传中...' : '上传失败';
+			el.appendChild(tip);
+		}
+		const remove = document.createElement('span');
+		remove.className = 'comment-picture-remove';
+		remove.title = '移除图片';
+		remove.textContent = '×';
+		el.appendChild(remove);
+		preview.appendChild(el);
+	}
+}
+
+/** 清空某个评论输入框里的图片并释放本地预览地址 */
+function clearCommentPictures(box: Element) {
+	const state = commentPictureStates.get(box);
+	if (!state) return;
+	state.items.forEach(item => URL.revokeObjectURL(item.objectUrl));
+	state.items = [];
+	renderCommentPictures(box);
+}
+
+/** 上传一张评论图片（支持 JPG/PNG/GIF 动图），返回与评论 pictures 字段兼容的信息 */
+async function uploadCommentPicture(file: File): Promise<CommentPictureUpload> {
+	const csrf = getCookies().bili_jct || '';
+	if (!csrf) throw new Error('请先登录后发表评论');
+	const fd = new FormData();
+	fd.append('file_up', file, file.name || 'image');
+	fd.append('category', 'daily');
+	fd.append('biz', 'new_dyn');
+	fd.append('csrf', csrf);
+	const response = await fetch('https://api.bilibili.com/x/dynamic/feed/draw/upload_bfs', {
+		method: 'POST',
+		body: fd,
+		credentials: 'include'
+	});
+	const json = await response.json();
+	if (!json || json.code !== 0 || !json.data?.image_url) {
+		throw new Error(json?.message || `上传失败（HTTP ${response.status}）`);
+	}
+	return json.data;
+}
+
+/** 开始上传一张图片并更新输入框中的状态 */
+function uploadCommentPictureItem(box: Element, state: CommentPictureState, item: CommentPictureItem) {
+	uploadCommentPicture(item.file).then(data => {
+		if (!state.items.includes(item)) return;
+		item.data = data;
+		item.status = 'done';
+		renderCommentPictures(box);
+	}, (e: any) => {
+		if (!state.items.includes(item)) return;
+		item.status = 'error';
+		debug.error('评论图片上传失败', e);
+		toast.error('图片上传失败', e?.message || String(e));
+		renderCommentPictures(box);
+	});
+}
+
+/**
+ * 发送带图评论：新版接口要求 multipart/form-data，`pictures` 为上传结果数组的 JSON 字符串；  
+ * 图片上传走动态图片接口 `upload_bfs`（支持 gif），文本内容可以为空（只发图片）。
+ */
+function sendCommentWithPictures(me: any, target: any, opt: any, cb: any, box: Element, state: CommentPictureState) {
+	const $ = (<any>window).$;
+	const $target = $(target);
+	const btn = $target.find('.comment-submit');
+	const ta = $target.find('textarea');
+	if (state.items.some(item => item.status === 'uploading')) {
+		toast.warning('图片还在上传中，请稍候');
+		return;
+	}
+	if (state.items.some(item => item.status === 'error')) {
+		toast.warning('有图片上传失败，请移除后再发送');
+		return;
+	}
+	const pictures = state.items.filter(item => item.status === 'done' && item.data).map(item => ({
+		img_src: item.data!.image_url,
+		img_width: item.data!.image_width,
+		img_height: item.data!.image_height,
+		img_size: item.data!.img_size
+	}));
+	if (!pictures.length) return;
+	if (btn.hasClass('disabled')) return;
+	const rawMsg = String(opt.msg ?? '');
+	const mg = rawMsg.replace(/\　{5,}/g, '　　　').replace(/\n{3,}/g, '\n\n\n') || rawMsg;
+	const message = (me.isSubReply ? (me.atMsg || '') : '') + mg;
+	ta.parent().removeClass('error');
+	btn.text('发送中').addClass('disabled');
+	clearTimeout(me.timer);
+	me.timer = setTimeout(() => {
+		clearTimeout(me.timer);
+		btn.text('发表评论').removeClass('disabled');
+		toast.warning('当前网速不太给力哦，请尝试重新提交~');
+	}, 5000);
+
+	const csrf = getCookies().bili_jct || '';
+	const fd = new FormData();
+	const appendIf = (key: string, value: any) => {
+		if (value === undefined || value === null || value === '' || value === 'undefined') return;
+		fd.append(key, String(value));
+	};
+	appendIf('oid', me.oid);
+	appendIf('type', me.pageType);
+	appendIf('root', opt.rid);
+	appendIf('parent', opt.pid);
+	fd.append('message', message);
+	fd.append('plat', String(opt.plat ?? 1));
+	appendIf('code', opt.code);
+	appendIf('code_v2', opt.code_v2);
+	fd.append('ordering', me.sort === 2 ? 'heat' : 'time');
+	fd.append('at_name_to_mid', '{}');
+	fd.append('pictures', JSON.stringify(pictures));
+	fd.append('has_vote_option', 'true');
+	fd.append('gaia_source', 'main_web');
+	fd.append('csrf', csrf);
+	const url = `https://api.bilibili.com/x/v2/reply/add?csrf=${encodeURIComponent(csrf)}`;
+	fetch(url, { method: 'POST', credentials: 'include', body: fd }).then(res => res.json()).then((data: any) => {
+		clearTimeout(me.timer);
+		btn.text('发表评论').removeClass('disabled');
+		if (data && data.code === 0) {
+			ta.val('');
+			clearCommentPictures(box);
+			toast.success(data.data?.success_toast || '发送成功');
+			me._removeCaptcha?.();
+			if (cb && data.data?.success_action === 0) {
+				cb(data.data.rpid, data.data.reply);
+			}
+			if (me.dynamicRepost) {
+				const checkbox = me.$root.find('.dynamic-repost-checkbox')[0];
+				if (checkbox && checkbox.checked) {
+					me.trigger('dynamicRepost', message, me.oid, me.userStatus.mid);
+				}
+			}
+		} else {
+			toast.error('评论发送失败', data?.message || '操作失败');
+		}
+	}).catch((e: any) => {
+		clearTimeout(me.timer);
+		btn.text('发表评论').removeClass('disabled');
+		debug.error('发送带图评论失败', e);
+		toast.error('评论发送失败', e?.message || String(e));
+	});
+}
+
 export class Comment {
 	/** 还原超链接标题 */
 	static commentJumpUrlTitle = false;
@@ -29,7 +291,6 @@ export class Comment {
 		this.bbComment();
 		this.initComment();
 		this.BiliComments();
-		this.pageCount();
 		this.jump();
 	}
 	/** 捕获评论组件 */
@@ -158,45 +419,26 @@ export class Comment {
 		});
 	}
 
-	/** 修复按时间排序评论翻页数 */
-	protected pageCount() {
-		jsonpHook("api.bilibili.com/x/v2/reply?", undefined, (res, url) => {
-			if (0 === res.code && res.data?.page) {
-				if (res.data.page.count) {
-					this.count = res.data.page.count;
-				} else if (this.count) {
-					res.data.page.count = this.count;
-				}
-				// if (res.data.mode === 3 && url.includes('sort=0')) {
-				//     // 排序模式 2-新评
-				//     res.data.mode = 2;
-				// }
-			}
-			return res;
-		}, false);
-	}
-	/** 预取评论页数 */
-	protected async getPageCount(that: any) {
-		if (that.oid) {
-			const res = await apiReply(that.oid, 1, that.pageType)
-			res.page?.count && (this.count = res.page.count);
-		}
-	}
 	/** 修复评论跳转 */
 	private jump() {
 		jsonpHook.async('x/v2/reply/jump?', undefined, async url => {
 			const obj = urlObj(url);
-			const data = await fetch(`https://api.bilibili.com/x/v2/reply/main?csrf=6c09e4c6405d1369c9e94e0d0a4f6790&mode=3&oid=${obj.oid}&pagination_str=%7B%22offset%22:%22%22%7D&plat=1&seek_rpid=${obj.rpid}&type=${obj.type}`, { credentials: 'include' });
-			const json = await data.json();
-			const { config, control, cursor, seek_root_reply, replies, top, upper } = json.data;
+			const json = await apiReplyWbiMain({
+				oid: obj.oid,
+				type: obj.type,
+				mode: 3,
+				offset: '',
+				seek_rpid: obj.rpid
+			}, { credentials: uid ? 'include' : 'omit' });
+			const { config, control, cursor, replies, top, upper } = json.data;
 			return {
 				code: 0,
 				data: {
 					config,
 					control,
 					mode: cursor.mode ?? 3,
-					page: { acount: cursor.all_count, count: this.count ?? cursor.all_count, num: 1, rt_num: 1, size: 20 },
-					replies: seek_root_reply ? [seek_root_reply].concat(replies) : replies,
+					page: { acount: cursor.all_count, count: cursor.all_count, num: 1, rt_num: 1, size: 20 },
+					replies,
 					support_mode: cursor.support_mode,
 					top,
 					upper
@@ -215,8 +457,146 @@ export class Comment {
 		this._createSubReplyItem();
 		this._registerEvent();
 		this._resolvePictures();
+		this._newReplyCursor();
+		this._newReplyPage();
+		this._newSubReplyPage();
+		this._commentPictures();
 		Comment.commentJumpUrlTitle && this._resolveJump();
 		this.quickLogin();
+	}
+	/**
+	 * 免登录评论：旧版组件的游标接口使用写死的 WBI 密钥且携带 cookie（含 buvid3），
+	 * 未登录时服务端只会返回 3 条评论。  
+	 * 这里改为调用新版 WBI 评论接口 `/x/v2/reply/wbi/main`（动态密钥 + 不带 cookie），
+	 * 复用旧组件在 `abtest.optimize` 模式下的渲染与滚动加载逻辑。
+	 */
+	protected _newReplyCursor() {
+		Feedback.prototype._getReplyByCursor = function (this: any) {
+			const me = this;
+			const deferred = (<any>window).$.Deferred();
+			const first = !me.next;
+			if (first) me.__wbiOffset = '';
+			const mode = me.sort === 0 ? 2 : 3;
+			apiReplyWbiMain({
+				oid: me.oid,
+				type: me.pageType,
+				mode,
+				offset: first ? '' : (me.__wbiOffset || ''),
+			}, { credentials: uid ? 'include' : 'omit' }).then((res: any) => {
+				if (res && res.code === 0 && res.data && res.data.cursor) {
+					me.__wbiOffset = res.data.cursor.pagination_reply?.next_offset || '';
+				}
+				deferred.resolve(res);
+			}, (e: any) => {
+				debug.error('获取新版评论失败', e);
+				deferred.reject(e);
+			});
+			return deferred.promise();
+		};
+	}
+	/**
+	 * 新版 WBI 评论接口的数字分页实现。  
+	 * 登录/未登录都走 `/x/v2/reply/wbi/main`：mode=3（热度）的游标 offset 可直接按页码构造；
+	 * mode=2（时间）的 offset 含上一条评论信息，只能沿 next_offset 顺序取并缓存。
+	 */
+	protected _newReplyPage() {
+		Feedback.prototype._getReplyByPage = function (this: any, p: number) {
+			const me = this;
+			const $ = (<any>window).$;
+			const deferred = $.Deferred();
+			const page = Math.max(1, Number(p) || 1);
+			const mode = me.sort === 0 ? 2 : 3;
+			const credentials: RequestCredentials = uid ? 'include' : 'omit';
+			const seq = (me.__wbiReqSeq = (me.__wbiReqSeq || 0) + 1);
+
+			const ensureCache = () => {
+				if (!me.__wbiPageCache || me.__wbiPageCache.mode !== mode) {
+					me.__wbiPageCache = { mode, pages: new Map<number, any>() };
+				}
+				return me.__wbiPageCache;
+			};
+			const isStale = () => seq !== me.__wbiReqSeq;
+			const resolve = (res: any, actualPage = page) => {
+				if (isStale()) return;
+				deferred.resolve(shapeWbiReplyResponse(res, page, WBI_REPLY_PAGE_SIZE, actualPage));
+			};
+			const reject = (e: any) => {
+				if (isStale()) return;
+				debug.error('获取新版评论失败', e);
+				deferred.reject(e);
+			};
+
+			(async () => {
+				const cache = ensureCache();
+				if (page === 1) {
+					// 重新加载第 1 页时顺便丢弃旧缓存；大页码跳转会重新建立缓存
+					cache.pages.clear();
+					const res = await apiReplyWbiMain({ oid: me.oid, type: me.pageType, mode, offset: '' }, { credentials });
+					if (!isStale() && res?.code === 0 && res.data) cache.pages.set(1, res);
+					resolve(res);
+					return;
+				}
+				if (cache.pages.has(page)) {
+					resolve(cache.pages.get(page));
+					return;
+				}
+				if (mode === 3) {
+					// 热度排序：offset 可按页码直接构造，任意页可直达
+					const res = await apiReplyWbiMain({ oid: me.oid, type: me.pageType, mode, offset: wbiHotPageOffset(page) }, { credentials });
+					if (!isStale() && res?.code === 0 && res.data) cache.pages.set(page, res);
+					resolve(res);
+					return;
+				}
+				// 时间排序：从已缓存的最后一页（或第 1 页）开始，沿 next_offset 顺序补到目标页
+				let start = 1;
+				while (start <= page && cache.pages.has(start)) start++;
+				let offset = start === 1 ? '' : (cache.pages.get(start - 1)?.data?.cursor?.pagination_reply?.next_offset || '');
+				let lastRes: any;
+				let lastPage = start - 1 || 1;
+				for (let cur = start; cur <= page; cur++) {
+					if (isStale()) return;
+					const res = await apiReplyWbiMain({ oid: me.oid, type: me.pageType, mode, offset }, { credentials });
+					if (isStale()) return;
+					lastRes = res;
+					lastPage = cur;
+					if (res?.code !== 0 || !res.data) break;
+					cache.pages.set(cur, res);
+					const next = res.data.cursor?.pagination_reply?.next_offset || '';
+					if (!next) break;
+					offset = next;
+				}
+				resolve(lastRes, lastPage);
+			})().catch(reject);
+			return deferred.promise();
+		};
+	}
+	/** 楼中楼翻页：匿名不用 JSONP（会带 cookie 导致 pn>=2 返回空页），改用 fetch 新版请求 */
+	protected _newSubReplyPage() {
+		Feedback.prototype._getSubReplyByPage = function (this: any, prid: number | string, p: number) {
+			const me = this;
+			const $ = (<any>window).$;
+			const deferred = $.Deferred();
+			apiReplySubReply({
+				oid: me.oid,
+				type: me.pageType,
+				root: prid,
+				pn: p,
+				ps: 10
+			}, { credentials: uid ? 'include' : 'omit' }).then((res: any) => {
+				const page = res?.data?.page;
+				// 旧组件的 _updateSubReplyByPage 收到空页会把整块楼中楼清空：这里直接 reject 保留原内容
+				if (res?.code === 0 && page && Number(page.size) === 0 && Number(p) > 1) {
+					debug.error('楼中楼翻页返回空页', res);
+					deferred.reject(res);
+					return;
+				}
+				deferred.resolve(res);
+			}, (e: any) => {
+				debug.error('获取楼中楼评论失败', e);
+				deferred.reject(e);
+			});
+			return deferred.promise();
+		};
 	}
 	/** 样式修补 */
 	protected styleFix() {
@@ -229,35 +609,21 @@ export class Comment {
 	}
 	/** 退出abtest，获取翻页评论区 */
 	protected initAbtest() {
-		const that = this;
 		Feedback.prototype.initAbtest = function () {
 
 			this.abtest = {};
+			// 统一走非 optimize 的数字分页路径：_getReplyByPage 已改为新版 WBI 评论接口
 			this.abtest.optimize = false; //abtest.web_reply_list
-
-			if (this.jumpId || this.noPage) {
-				this.abtest.optimize = false;
-			} // TODO: 漫画独立处理他们的pc 端内容
-
-
-			if (this.appMode === 'comic') {
-				this.abtest.optimize = false;
-			}
-
-			// 优先获取评论总数
-			that.getPageCount(this).finally(() => {
-				this.init();
-				if (!document.querySelector('.b-head')) {
-					// 补充评论总数节点
-					const div = addElement('div', { class: `b-head` }, undefined, '<span class="b-head-t results"></span><span class="b-head-t">评论</span>');
-					const com = document.querySelector<HTMLElement>('.bb-comment');
-					com?.insertAdjacentElement('beforebegin', div);
-					com?.parentElement?.classList.add('common');
-					addCss('.b-head{font-size:18px;line-height:24px;color:#222;margin:0 0 20px}.b-head .results{margin-right:10px}', 'b-head');
-				}
-			});
-
 			this._registerEvent();
+			this.init();
+			if (!document.querySelector('.b-head')) {
+				// 补充评论总数节点
+				const div = addElement('div', { class: `b-head` }, undefined, '<span class="b-head-t results"></span><span class="b-head-t">评论</span>');
+				const com = document.querySelector<HTMLElement>('.bb-comment');
+				com?.insertAdjacentElement('beforebegin', div);
+				com?.parentElement?.classList.add('common');
+				addCss('.b-head{font-size:18px;line-height:24px;color:#222;margin:0 0 20px}.b-head .results{margin-right:10px}', 'b-head');
+			}
 		};
 	}
 	/** 添加回小页码区 */
@@ -596,6 +962,118 @@ export class Comment {
 			}
 			return pictureList.join('');
 		}
+	}
+	/** 评论附加图片按钮、缩略图与 multipart 发送 */
+	protected _commentPictures() {
+		addCss([
+			'.comment-add-image{padding:0;width:66px;height:24px;color:#99a2aa;border:1px solid #e5e9ef;border-radius:4px;position:relative;font-size:12px;text-align:center;line-height:23px;margin-left:6px;margin-top:3px;cursor:pointer;display:inline-block;box-shadow:0 1px 10px 0 rgba(106,115,133,.25)}',
+			'.comment-add-image:hover{color:#6d757a}',
+			'.comment-send.no-login .comment-add-image{background-color:#e5e9ef}',
+			'.comment-add-image .comment-add-image-icon{display:inline-block;vertical-align:middle;line-height:1;width:16px;height:16px;margin-right:5px}',
+			'.comment-add-image .text{display:inline-block;vertical-align:middle;line-height:1;font-size:12px !important}',
+			'.comment-picture-preview{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;max-width:100%}',
+			'.comment-picture-preview:empty{display:none}',
+			'.comment-picture-item{position:relative;width:72px;height:72px;border:1px solid #e5e9ef;border-radius:4px;overflow:hidden;background:#f4f5f7;flex:0 0 auto}',
+			'.comment-picture-item img{width:100%;height:100%;object-fit:cover;display:block}',
+			'.comment-picture-item .comment-picture-remove{position:absolute;right:2px;top:2px;width:18px;height:18px;line-height:16px;text-align:center;border-radius:50%;background:rgba(0,0,0,.55);color:#fff;font-size:14px;cursor:pointer;z-index:1}',
+			'.comment-picture-item .comment-picture-tip{position:absolute;left:0;right:0;bottom:0;background:rgba(0,0,0,.55);color:#fff;font-size:11px;line-height:20px;text-align:center}',
+			'.comment-picture-item.uploading img{opacity:.45}',
+			'.comment-picture-item.error{border-color:#e40c0c}',
+			'.comment-picture-item.error .comment-picture-tip{background:#e40c0c}',
+		].join(''), 'comment-picture');
+		const proto = Feedback.prototype;
+		if (proto.__blodCommentPictures) return;
+		proto.__blodCommentPictures = true;
+		const $ = (<any>window).$;
+		const $doc = $(document);
+
+		// 在评论输入框表情按钮的右侧插入“添加图片”按钮
+		const originalCreateReplyBox = proto._createReplyBox;
+		proto._createReplyBox = function (this: any, options: any) {
+			const html = originalCreateReplyBox.call(this, options);
+			if (typeof html !== 'string') return html;
+			return html.replace(/(<div class="comment-emoji">[\s\S]*?<\/div>)/, (match: string) => match + COMMENT_PICTURE_BUTTON);
+		};
+
+		// 点击“添加图片”：创建/触发文件选择框
+		$doc.off('click.commentPictures', '.comment-add-image').on('click.commentPictures', '.comment-add-image', function (this: HTMLElement, e: any) {
+			e.preventDefault();
+			e.stopPropagation();
+			if (!uid) {
+				toast.warning('请先登录后发表评论');
+				return;
+			}
+			const box = $(this).closest('.comment-send')[0] as HTMLElement | undefined;
+			if (!box) return;
+			let input = box.querySelector<HTMLInputElement>('input.comment-image-file');
+			if (!input) {
+				const created = document.createElement('input');
+				created.type = 'file';
+				created.className = 'comment-image-file';
+				created.accept = 'image/jpeg,image/png,image/gif,.jpg,.jpeg,.png,.gif';
+				created.multiple = true;
+				created.style.display = 'none';
+				created.addEventListener('change', () => {
+					const state = getCommentPictureState(box);
+					const files = Array.from(created.files || []);
+					created.value = '';
+					if (!files.length) return;
+					const remaining = COMMENT_PICTURE_LIMIT - state.items.length;
+					if (remaining <= 0) {
+						toast.warning(`最多添加 ${COMMENT_PICTURE_LIMIT} 张图片`);
+						return;
+					}
+					if (files.length > remaining) {
+						toast.warning(`最多添加 ${COMMENT_PICTURE_LIMIT} 张图片，已忽略多余的图片`);
+					}
+					for (const file of files.slice(0, remaining)) {
+						if (!/^image\/(jpeg|png|gif)$/i.test(file.type) && !/\.(jpe?g|png|gif)$/i.test(file.name)) {
+							toast.warning('仅支持 JPG、PNG、GIF 图片');
+							continue;
+						}
+						const item: CommentPictureItem = {
+							id: ++commentPictureSeed,
+							file,
+							objectUrl: URL.createObjectURL(file),
+							status: 'uploading'
+						};
+						state.items.push(item);
+						renderCommentPictures(box);
+						uploadCommentPictureItem(box, state, item);
+					}
+				});
+				box.appendChild(created);
+				input = created;
+			}
+			input.click();
+		});
+
+		// 移除待发送图片
+		$doc.off('click.commentPictureRemove', '.comment-picture-remove').on('click.commentPictureRemove', '.comment-picture-remove', function (this: HTMLElement, e: any) {
+			e.preventDefault();
+			e.stopPropagation();
+			const box = $(this).closest('.comment-send')[0] as HTMLElement | undefined;
+			const itemEl = $(this).closest('.comment-picture-item')[0] as HTMLElement | undefined;
+			if (!box || !itemEl) return;
+			const state = getCommentPictureState(box);
+			const id = Number(itemEl.getAttribute('data-id'));
+			const index = state.items.findIndex(item => item.id === id);
+			if (index < 0) return;
+			const [removed] = state.items.splice(index, 1);
+			if (removed) URL.revokeObjectURL(removed.objectUrl);
+			renderCommentPictures(box);
+		});
+
+		// 发送：带图评论走 multipart；不带图的评论保持旧组件原逻辑
+		const originalSendMsg = proto._sendMsg;
+		proto._sendMsg = function (this: any, target: any, opt: any, cb: any) {
+			const box = $(target).closest('.comment-send')[0] as HTMLElement | undefined;
+			const state = box ? commentPictureStates.get(box) : undefined;
+			if (!box || !state || !state.items.length) {
+				return originalSendMsg.call(this, target, opt, cb);
+			}
+			return sendCommentWithPictures(this, target, opt, cb, box, state);
+		};
 	}
 	/** 快速登录 */
 	protected quickLogin() {

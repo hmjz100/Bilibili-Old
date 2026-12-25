@@ -37,15 +37,25 @@ import { ISliderBlockValue, SliderBlock } from "./ui/utils/slider";
 import { SwitchButton } from "./ui/utils/switch";
 import { user } from "./user";
 import { userStatus } from "./userstatus";
-import { UPOS } from "./videolimit";
+import {
+	UPOS_BACKUP, UPOS_BUILTIN_SERVERS, UPOS_LIST_SPEED, UPOS_NONE, UPOS_SMART, uposEnsureServers,
+	uposGetServers, uposGetSpeedResult, uposIsBackupMode, uposIsSmartMode, uposNormalizeSettings,
+	uposRefreshServers, uposResolveHost, uposTestSpeed
+} from "./videolimit";
 import {
 	BSB_BUILTIN_SERVER, BSB_CATEGORIES, BSB_SERVER_LIST_URL, BSBVoteType, bsbEnsureServers, bsbGetServers,
-	bsbRefreshServers, bsbSetServers, validateBSBServer
+	bsbGeneratePrivateID, bsbGetPrivateUserID, bsbGetPublicUserID, bsbGetUserInfo, bsbGetUsername,
+	bsbNormalizePrivateID, bsbRefreshServers, bsbSetServers, bsbSetUsername, validateBSBServer
 } from "../io/api-bsb";
 import { SBCategoryOption, SBSourceType } from "../io/api-sponsorblock";
 import { addElement } from "../utils/element";
-import md5 from "md5";
-import { sha256Hex } from "../io/api-bsb";
+
+/** 转义要拼进 HTML 的文本 */
+function escapeHTMLText(value: string) {
+	return value.replace(/[&<>"']/g, c => (<Record<string, string>>{
+		'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+	})[c]);
+}
 
 /** 菜单项 */
 export const Menus = {
@@ -63,6 +73,12 @@ export class UI {
 	protected interface = new BiliOldInterface();
 	protected menuitem: Record<keyof typeof Menus, Menuitem> = <any>{};
 	protected settingItem: Record<keyof typeof userStatus, SettingItem> = <any>{}
+	/** 私人 ID 更新序号，避免异步计算公开 ID 时旧结果覆盖新结果 */
+	protected bsbIdSeq = 0;
+	/** 最近一次从服务器读取到的用户名 */
+	protected bsbUsername = '';
+	/** 用户名读取序号，避免并发读取时旧结果覆盖新结果 */
+	protected bsbUsernameSeq = 0;
 	constructor() {
 		this.initMenu();
 		this.initSettings();
@@ -268,7 +284,6 @@ export class UI {
 		z-index: 11115;
 		line-height: 14px;
 		width: min(420px, 90vw);
-		max-height: 80vh;
 		overflow: hidden;
 	}
 	.contain {
@@ -277,6 +292,9 @@ export class UI {
 		max-height: 80vh;
 	}
 	.fork {
+		display: flex;
+		align-items: center;
+		justify-content: center;
 		position: absolute;
 		transform: scale(0.8);
 		right: 10px;
@@ -443,7 +461,6 @@ export class UI {
 		z-index: 11115;
 		line-height: 14px;
 		width: min(560px, 92vw);
-		max-height: 80vh;
 		overflow: hidden;
 	}
 	.contain {
@@ -453,6 +470,9 @@ export class UI {
 		gap: 8px;
 	}
 	.fork {
+		display: flex;
+		align-items: center;
+		justify-content: center;
 		position: absolute;
 		transform: scale(0.8);
 		right: 10px;
@@ -489,6 +509,7 @@ export class UI {
 		padding: 3px 8px;
 		border: 0;
 		border-radius: 3px;
+		color: #000;
 		background: #f0f0f0;
 		cursor: pointer;
 		font-size: 12px;
@@ -644,13 +665,11 @@ export class UI {
 					<button type="button" data-act="edit">修改</button>
 					<button type="button" data-act="del">删除</button>
 				</span>
-			</div>`).join('') : '<div class="empty">尚未配置服务器。请求时将使用内置服务器。</div>';
+			</div>`).join('') : `<div class="empty">尚未配置服务器。将使用内置服务器 <code>${escapeHTML(BSB_BUILTIN_SERVER)}</code>。</div>`;
 			editor.hidden = editingIndex === null;
 			saveBtn.textContent = editingIndex === -1 ? '添加' : '保存';
 			const updatedAt = Number(user.userStatus!.bsb.serversUpdatedAt) || 0;
-			footer.innerHTML = `内置服务器：<code>${escapeHTML(BSB_BUILTIN_SERVER)}</code><br>
-				首次运行或尚未配置时，会从 <a href="${BSB_SERVER_LIST_URL}" target="_blank">社区服务器列表</a> 自动获取，并按「服务器地址 + <code>/api/</code>」补全。<br>
-				${updatedAt ? `列表最近更新：${new Date(updatedAt).toLocaleString()}` : '列表尚未从社区更新。'}`;
+			footer.innerHTML = `首次配置会从<a href="${BSB_SERVER_LIST_URL}" target="_blank">社区服务器列表</a>获取地址。${updatedAt ? `列表最近更新：${new Date(updatedAt).toLocaleString()}` : '列表尚未从社区更新。'}`;
 		};
 		const cancel = () => {
 			editingIndex = null;
@@ -792,27 +811,549 @@ export class UI {
 			});
 		}
 	}
-	/** 更新公开 ID 显示（私人 ID 经过 5000 次 SHA-256 计算） */
-	protected async updatePublicIdDisplay() {
-		const privateId = user.userStatus!.bsb.privateId || '';
-		let publicId = '';
-		if (privateId.length > 0) {
-			let hash = await sha256Hex(privateId);
-			// 重复 5000 次 SHA-256（第一次已计算，再做 4999 次）
-			for (let i = 1; i < 5000; i++) {
-				hash = await sha256Hex(hash);
+	/**
+	 * 显示替换 UPOS 服务器页面：为各类视频选择服务器，并支持从 cdn.json【深圳】列表拉取合并新服务器与测速。  
+	 * 页面风格与【空降助手】服务器设置一致：顶部为设置项，下方为服务器列表（显示地址与服务商标签，并按测速结果实时排序）。
+	 */
+	protected showUposServers() {
+		// 打开页面时再校验一次：对不上当前选项的旧值/无效值直接重置为默认
+		uposNormalizeSettings();
+		const box = document.createElement('div');
+		const shadow = box.attachShadow({ mode: 'closed' });
+		shadow.innerHTML = `<div class="box">
+	<div class="contain">
+		<div class="title">替换 UPOS 服务器</div>
+		<div class="scenarios">
+			<label class="scenario"><span>泰区</span><select data-key="th"></select></label>
+			<label class="scenario"><span>港澳台</span><select data-key="gat"></select></label>
+			<label class="scenario"><span>一般视频</span><select data-key="nor"></select></label>
+			<label class="scenario"><span>下载</span><select data-key="download"></select></label>
+		</div>
+		<div class="toolbar">
+			<button type="button" class="refresh">获取新</button>
+			<button type="button" class="speed-all">全部测速</button>
+			<span class="hint">点击【测速】测试服务器</span>
+		</div>
+		<div class="list"></div>
+		<div class="footer"></div>
+	</div>
+	<div class="fork"></div>
+</div>
+<style type="text/css">
+	.box {
+		top: 50%;
+		left: 50%;
+		transform: translateX(-50%) translateY(-50%);
+		transition: 0.3s cubic-bezier(0.22, 0.61, 0.36, 1);
+		padding: 12px;
+		background-color: #fff;
+		color: black;
+		border-radius: 8px;
+		box-shadow: 0 4px 12px 0 rgb(0 0 0 / 5%);
+		border: 1px solid rgba(136, 136, 136, 0.13333);
+		box-sizing: border-box;
+		position: fixed;
+		font-size: 13px;
+		z-index: 11115;
+		line-height: 14px;
+		width: min(560px, 92vw);
+		overflow: hidden;
+	}
+	.contain {
+		display: flex;
+		flex-direction: column;
+		max-height: 80vh;
+		gap: 8px;
+	}
+	.fork {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		position: absolute;
+		transform: scale(0.8);
+		right: 10px;
+		top: 10px;
+		height: 20px;
+		width: 20px;
+		cursor: pointer;
+	}
+	.fork:hover {
+		border-radius: 50%;
+		background-color: rgba(0, 0, 0, 10%);
+	}
+	.fork svg {
+		width: 14px;
+		height: 14px;
+		fill: #999;
+	}
+	.fork:hover svg {
+		fill: #333;
+	}
+	.title {
+		font-weight: bold;
+		text-align: center;
+		padding: 0 28px 8px 0;
+		border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+	}
+	.scenarios {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 6px 12px;
+	}
+	.scenario {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		font-size: 12px;
+	}
+	.scenario > span {
+		flex: 0 0 auto;
+		color: #555;
+	}
+	.scenario select {
+		flex: 1;
+		min-width: 0;
+		padding: 3px 4px;
+		border: 1px solid #ccc;
+		border-radius: 3px;
+		font-size: 11px;
+		background: #fff;
+		color: #000;
+		outline: none;
+	}
+	.scenario select:focus {
+		border-color: #00a1d6;
+	}
+	.toolbar {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+	}
+	.toolbar button, .row button {
+		padding: 3px 8px;
+		border: 0;
+		border-radius: 3px;
+		color: #000;
+		background: #f0f0f0;
+		cursor: pointer;
+		font-size: 12px;
+		line-height: 1.4;
+		transition: background 0.15s;
+	}
+	.toolbar button:hover, .row button:hover {
+		background: #e0e0e0;
+	}
+	.toolbar button:disabled, .row button:disabled {
+		opacity: .4;
+		cursor: default;
+	}
+	.toolbar .refresh {
+		background: #00a1d6;
+		color: #fff;
+	}
+	.toolbar .refresh:hover {
+		background: #00b4e6;
+	}
+	.hint {
+		margin-left: auto;
+		color: #999;
+		font-size: 11px;
+	}
+	.list {
+		overflow: auto;
+		min-height: 40px;
+	}
+	.row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 6px 0;
+		border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+		font-size: 12px;
+	}
+	.row:last-child {
+		border-bottom: none;
+	}
+	.idx {
+		width: 18px;
+		flex-shrink: 0;
+		color: #999;
+		text-align: right;
+	}
+	.url {
+		flex: 1;
+		min-width: 0;
+		font-family: monospace;
+		font-size: 11px;
+		word-break: break-all;
+	}
+	.provider {
+		flex-shrink: 0;
+		padding: 1px 6px;
+		border-radius: 2px;
+		background: #00a1d6;
+		color: #fff;
+		font-size: 10px;
+		white-space: nowrap;
+	}
+	.speed {
+		flex: 0 0 auto;
+		max-width: 160px;
+		color: #666;
+		font-size: 11px;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.row button {
+		flex-shrink: 0;
+	}
+	.empty {
+		padding: 16px 0;
+		text-align: center;
+		color: #999;
+		font-size: 12px;
+	}
+	.footer {
+		color: #999;
+		font-size: 11px;
+		line-height: 1.6;
+		border-top: 1px solid rgba(0, 0, 0, 0.06);
+		padding-top: 6px;
+	}
+	.footer a {
+		color: #00a1d6;
+	}
+</style>`;
+		const title = shadow.querySelector('.title') as HTMLDivElement;
+		const list = shadow.querySelector('.list') as HTMLDivElement;
+		const footer = shadow.querySelector('.footer') as HTMLDivElement;
+		const refreshBtn = shadow.querySelector('.refresh') as HTMLButtonElement;
+		const speedAllBtn = shadow.querySelector('.speed-all') as HTMLButtonElement;
+		const fork = shadow.querySelector('.fork') as HTMLDivElement;
+		const selects = Array.from(shadow.querySelectorAll('select')) as HTMLSelectElement[];
+		let fetching = false;
+		let speedAllRunning = false;
+		const escapeHTML = (value: string) => value.replace(/[&<>"']/g, c => (<Record<string, string>>{
+			'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+		})[c]);
+		/** 测速结果的展示文本 */
+		const speedText = (host: string) => {
+			const r = uposGetSpeedResult(host);
+			if (!r) return '—';
+			if (r.status === 'testing') return '测速中…';
+			if (r.status === 'error') return `失败：${r.error || '未知错误'}`;
+			const ms = r.time ? ` · ${r.time}ms` : '';
+			if (r.speed !== undefined) {
+				return `${r.speed >= 1024 ? `${(r.speed / 1024).toFixed(2)} MB/s` : `${r.speed.toFixed(0)} KB/s`}${ms}`;
 			}
-			publicId = hash;
+			return `${r.time ?? 0}ms`;
+		};
+		/** 更新单个服务器行的测速结果（不重绘整个列表） */
+		const updateSpeedCell = (host: string) => {
+			const row = Array.from(list.querySelectorAll<HTMLElement>('.row')).find(d => d.dataset.host === host);
+			const cell = row?.querySelector<HTMLElement>('.speed');
+			if (!cell) return;
+			const r = uposGetSpeedResult(host);
+			cell.textContent = speedText(host);
+			cell.title = r && r.status === 'error' ? (r.error || '') : '';
+		};
+		/** 按测速结果排序：成功的在前（有速度按速度降序，否则按延迟升序），未测/测速中保持原顺序，失败置后 */
+		const getSortedServers = () => {
+			return uposGetServers()
+				.map((server, index) => ({ server, index }))
+				.sort((a, b) => {
+					const ra = uposGetSpeedResult(a.server.host);
+					const rb = uposGetSpeedResult(b.server.host);
+					const rank = (r: typeof ra) => !r || r.status === 'testing' ? 1 : r.status === 'error' ? 2 : 0;
+					const ka = rank(ra), kb = rank(rb);
+					if (ka !== kb) return ka - kb;
+					if (ka === 0 && ra && rb) {
+						const sa = typeof ra.speed === 'number' ? ra.speed : -1;
+						const sb = typeof rb.speed === 'number' ? rb.speed : -1;
+						if (sa !== sb) return sb - sa;
+						const ta = typeof ra.time === 'number' ? ra.time : Infinity;
+						const tb = typeof rb.time === 'number' ? rb.time : Infinity;
+						if (ta !== tb) return ta - tb;
+					}
+					return a.index - b.index;
+				})
+				.map(d => d.server);
+		};
+		/** 按最新测速结果原地重排列表行（保留按钮状态与滚动位置） */
+		const reorderList = () => {
+			const servers = getSortedServers();
+			const rows = new Map<string, HTMLElement>();
+			list.querySelectorAll<HTMLElement>('.row').forEach(row => {
+				if (row.dataset.host) rows.set(row.dataset.host, row);
+			});
+			servers.forEach((server, index) => {
+				const row = rows.get(server.host);
+				if (!row) return;
+				const idx = row.querySelector<HTMLElement>('.idx');
+				if (idx) idx.textContent = String(index + 1);
+				list.appendChild(row);
+			});
+		};
+		/** 渲染四类视频的服务器选择框 */
+		const renderScenarios = () => {
+			const status = user.userStatus!.uposReplace;
+			const hosts = getSortedServers().map(d => d.host);
+			selects.forEach(select => {
+				const key = select.dataset.key as 'th' | 'gat' | 'nor' | 'download';
+				// 泰区限制视频必须选择服务器替换（沿用原有行为），其余类型允许不替换、列表测速、智能（从视频地址）或备用（从视频地址）
+				const allowNone = key !== 'th';
+				const saved = status[key];
+				const resolved = uposResolveHost(saved);
+				let current: string;
+				if (allowNone) {
+					if (uposIsBackupMode(saved)) current = UPOS_BACKUP;
+					else if (uposIsSmartMode(saved)) current = UPOS_SMART;
+					else if (saved === UPOS_LIST_SPEED) current = UPOS_LIST_SPEED;
+					else current = resolved && hosts.indexOf(resolved) >= 0 ? resolved : UPOS_NONE;
+				} else {
+					current = resolved && hosts.indexOf(resolved) >= 0 ? resolved : (hosts[0] || '');
+				}
+				const options = allowNone ? [UPOS_NONE, UPOS_LIST_SPEED, UPOS_SMART, UPOS_BACKUP].concat(hosts) : hosts;
+				select.innerHTML = options.map(d => `<option value="${escapeHTML(d)}">${escapeHTML(d)}</option>`).join('');
+				select.value = options.indexOf(current) >= 0 ? current : (options[0] || '');
+			});
+		};
+		/** 渲染服务器列表（展示服务器地址 + 服务商标签，并按测速结果实时排序） */
+		const renderList = () => {
+			const servers = getSortedServers();
+			title.textContent = `替换 UPOS 服务器（${servers.length}）`;
+			list.innerHTML = servers.length ? servers.map((d, i) => `<div class="row" data-host="${escapeHTML(d.host)}">
+				<span class="idx">${i + 1}</span>
+				<span class="url" title="${escapeHTML(d.host)}">${escapeHTML(d.host)}</span>
+				${d.provider ? `<span class="provider">${escapeHTML(d.provider)}</span>` : ''}
+				<span class="speed">${escapeHTML(speedText(d.host))}</span>
+				<button type="button" data-act="test">测速</button>
+			</div>`).join('') : `<div class="empty">暂无服务器</div>`;
+		};
+		/** 渲染底部说明与更新时间 */
+		const renderFooter = () => {
+			const status = user.userStatus!.uposReplace;
+			const total = uposGetServers().length;
+			const builtin = UPOS_BUILTIN_SERVERS.length;
+			const updatedAt = Number(status.serversUpdatedAt) || 0;
+			footer.innerHTML = `内置 ${builtin} 个已收集的 UPOS 服务器；已从<a href="https://github.com/Kanda-Akihito-Kun/ccb/blob/main/data/cdn.json" target="_blank">cdn.json</a>合并新增 ${Math.max(0, total - builtin)} 个（只取【深圳】列表中的 upos-sz- 源）。${updatedAt ? `列表最近更新：${new Date(updatedAt).toLocaleString()}` : '列表尚未从 cdn.json 更新。'}<br>标签只按 upos-sz-mirror[xx] 的 xx 硬编码显示服务商名称，其他地址不显示标签；列表会按测速结果实时排序。测速会用当前视频的媒体地址替换主机后请求一段数据（无可用视频源时只测延迟）。`;
+		};
+		const renderAll = () => {
+			renderScenarios();
+			renderList();
+			renderFooter();
+		};
+		/** 测速并在开始/结束时立即更新结果文本与排序 */
+		const runTest = async (host: string) => {
+			const task = uposTestSpeed(host);
+			// uposTestSpeed 在第一个 await 前会同步写入 testing 状态
+			updateSpeedCell(host);
+			reorderList();
+			renderScenarios();
+			await task;
+			updateSpeedCell(host);
+			reorderList();
+			renderScenarios();
+		};
+		/** 对列表中的所有服务器测速（限制并发数） */
+		const testAll = async () => {
+			if (speedAllRunning) return;
+			speedAllRunning = true;
+			speedAllBtn.disabled = true;
+			speedAllBtn.textContent = '测速中…';
+			const queue = uposGetServers().map(d => d.host);
+			const workers = Array.from({ length: Math.min(6, queue.length) }, async () => {
+				while (queue.length) {
+					const host = queue.shift()!;
+					await runTest(host);
+				}
+			});
+			try {
+				await Promise.all(workers);
+			} finally {
+				speedAllRunning = false;
+				speedAllBtn.disabled = false;
+				speedAllBtn.textContent = '全部测速';
+			}
+		};
+		selects.forEach(select => {
+			select.addEventListener('change', () => {
+				const key = select.dataset.key as 'th' | 'gat' | 'nor' | 'download';
+				user.userStatus!.uposReplace[key] = select.value;
+			});
+		});
+		list.addEventListener('click', async (e: Event) => {
+			const btn = (<HTMLElement>e.target).closest('button');
+			if (!btn || btn.dataset.act !== 'test') return;
+			const row = btn.closest('.row') as HTMLElement | null;
+			const host = row?.dataset.host;
+			if (!host) return;
+			btn.disabled = true;
+			try {
+				await runTest(host);
+			} finally {
+				btn.disabled = false;
+			}
+		});
+		refreshBtn.addEventListener('click', async () => {
+			if (fetching) return;
+			fetching = true;
+			refreshBtn.disabled = true;
+			const text = refreshBtn.textContent;
+			refreshBtn.textContent = '获取中…';
+			try {
+				const { added, total } = await uposRefreshServers();
+				renderAll();
+				toast.success(`已获取服务器列表：新增 ${added} 个，共 ${total} 个`);
+			} catch (e) {
+				toast.error('获取服务器列表失败！', e);
+				renderAll();
+			} finally {
+				fetching = false;
+				refreshBtn.disabled = false;
+				refreshBtn.textContent = text;
+			}
+		});
+		speedAllBtn.addEventListener('click', () => { testAll(); });
+		const hide = () => {
+			box.remove();
+			document.removeEventListener('click', outside);
+		};
+		const outside = (e: Event) => {
+			if (!box.contains(<Node>e.target)) hide();
+		};
+		fork.innerHTML = svgFork;
+		fork.addEventListener('click', hide);
+		// 弹窗可能在 100ms 内被关闭，届时不要再挂载外部点击监听
+		setTimeout(() => {
+			document.body.contains(box) && document.addEventListener('click', outside);
+		}, 100);
+		document.body.appendChild(box);
+		renderAll();
+		// 首次使用或列表未加载时，拉取 cdn.json 并合并新服务器
+		uposEnsureServers().then(() => {
+			if (!box.isConnected) return;
+			renderAll();
+		});
+	}
+	/** 读取设置项里的输入框组件 */
+	protected getBSBInput(id: 'bsb.privateId' | 'bsb.publicId' | 'bsb.username') {
+		const item = this.settingItem[<'bsb'>id];
+		const container = item && (<any>item)._value as HTMLDivElement | undefined;
+		return container?.querySelector(`input-${_Slug_}`) as InputArea | null;
+	}
+	/** 给输入框设置项追加【保存】按钮：输入内容只在点击保存后生效，不会在失焦时自动提交 */
+	protected addBSBInputSaveButton(id: 'bsb.privateId' | 'bsb.username', callback: () => void) {
+		const item = this.settingItem[<'bsb'>id];
+		const container = item && (<any>item)._value as HTMLDivElement | undefined;
+		if (!container) return;
+		const button = new PushButton();
+		button.text = '保存';
+		button.style.flex = '0 0 auto';
+		button.style.marginLeft = '6px';
+		button.addEventListener('change', callback);
+		container.appendChild(button);
+	}
+	/** 点击保存时提交私人 ID 输入框里的内容 */
+	protected saveBSBPrivateId() {
+		const input = this.getBSBInput('bsb.privateId');
+		const value = input?.currentValue;
+		if (typeof value === 'string') this.applyBSBPrivateId(value);
+	}
+	/** 点击保存时提交用户名输入框里的内容 */
+	protected saveBSBUsername() {
+		const input = this.getBSBInput('bsb.username');
+		const value = input?.currentValue;
+		if (typeof value === 'string') this.updateBSBUsername(value);
+	}
+	/**
+	 * 应用私人 ID：原样保存用户输入并重新计算只读的公开 ID。  
+	 * 私人 ID 经规范化后才是提交给服务器的 userID：< 30 字符时为其小写 MD5（32 位），否则为原值。  
+	 * 留空时填充一个新的 32 位随机私人 ID；非空输入不会被替换。
+	 */
+	protected async applyBSBPrivateId(value: string) {
+		const old = user.userStatus!.bsb.privateId || '';
+		if (!value) {
+			value = bsbGeneratePrivateID();
+			this.getBSBInput('bsb.privateId')?.update({ value });
 		}
-		user.userStatus!.bsb.publicId = publicId;
-		// 更新设置界面显示
-		const publicIdItem = this.settingItem[<'bsb'>'bsb.publicId'];
-		if (publicIdItem) {
-			const container = (<any>publicIdItem)._value as HTMLDivElement;
-			const select = container?.querySelector('select-menu') as SelectMenu | null;
-			if (select && typeof select.update === 'function') {
-				select.update({ value: publicId || '(未设置)' });
-			}
+		if (value !== old) user.userStatus!.bsb.privateId = value;
+		const seq = ++this.bsbIdSeq;
+		const publicId = await bsbGetPublicUserID(bsbNormalizePrivateID(value));
+		if (seq !== this.bsbIdSeq) return;
+		if (user.userStatus!.bsb.publicId !== publicId) user.userStatus!.bsb.publicId = publicId;
+		this.getBSBInput('bsb.publicId')?.update({ value: publicId });
+		if (value !== old) this.loadBSBUsername();
+	}
+	/** 从服务器读取当前用户名并显示到【修改用户名】输入框 */
+	protected async loadBSBUsername() {
+		const seq = ++this.bsbUsernameSeq;
+		if (!bsbGetPrivateUserID()) {
+			this.bsbUsername = '';
+			return;
+		}
+		const { data, status } = await bsbGetUsername();
+		if (seq !== this.bsbUsernameSeq) return;
+		if (status === 200 && data && typeof data.userName === 'string') {
+			this.bsbUsername = data.userName;
+			this.getBSBInput('bsb.username')?.update({ value: data.userName });
+		}
+	}
+	/** 提交新的用户名（留空则恢复为公开 ID 作为默认显示） */
+	protected async updateBSBUsername(value: string) {
+		const username = value.trim();
+		const input = this.getBSBInput('bsb.username');
+		if (username === this.bsbUsername) {
+			input?.update({ value: username });
+			return;
+		}
+		if (username.length > 64) {
+			toast.error('用户名最多 64 个字符', '未修改');
+			input?.update({ value: this.bsbUsername });
+			return;
+		}
+		const { status } = await bsbSetUsername(username);
+		if (status === 200) {
+			// 直接回显刚提交的用户名，不立即重新读取（服务器 getUsername 走只读副本，可能短暂读到旧值）
+			const shownName = username || await bsbGetPublicUserID(bsbGetPrivateUserID());
+			this.bsbUsername = shownName;
+			input?.update({ value: shownName });
+			toast.success(username ? '用户名已修改' : '用户名已恢复为公开 ID');
+		} else {
+			toast.error('修改用户名失败', status === 429 ? '每分钟只能修改一次用户名' : `HTTP ${status}`);
+			input?.update({ value: this.bsbUsername });
+		}
+	}
+	/** 从服务器获取并展示当前用户的贡献数据 */
+	protected async showBSBUserInfo() {
+		const msg = toast.list('获取用户数据 >>>');
+		try {
+			const { data, status } = await bsbGetUserInfo();
+			if (status !== 200 || !data || typeof data !== 'object') throw new Error(`HTTP ${status}`);
+			const num = (v: unknown) => {
+				const n = Number(v);
+				return Number.isFinite(n) ? n : 0;
+			};
+			const minutes = num(data.minutesSaved);
+			const infoLines = [
+				`用户名：${escapeHTMLText(String(data.userName || '（未设置）'))}`,
+				`公开 ID：<code style="word-break:break-all;overflow-wrap:anywhere">${escapeHTMLText(String(data.userID || ''))}</code>`,
+				`提交片段：${num(data.segmentCount)} 个（被忽略 ${num(data.ignoredSegmentCount)} 个）`,
+				`节省时间：${minutes.toFixed(1)} 分钟（约 ${(minutes / 60).toFixed(1)} 小时）`,
+				`观看次数：${num(data.viewCount)} 次（被忽略 ${num(data.ignoredViewCount)} 次）`,
+				`声望：${num(data.reputation).toFixed(1)}`,
+				`警告：${num(data.warnings)} 次`,
+				`VIP：${data.vip ? '是' : '否'}`
+			];
+			alert(`<div style="display:flex;flex-direction:column;gap:2px;min-width:0;max-width:100%;overflow-wrap:anywhere;word-break:break-word;">${infoLines.map(d => `<div>${d}</div>`).join('')}</div>`, '用户数据');
+			msg.type = 'success';
+			msg.push('已获取用户数据');
+		} catch (e) {
+			msg.type = 'error';
+			msg.push('获取用户数据失败', e);
+		} finally {
+			msg.delay = user.userStatus!.toast.delay;
 		}
 	}
 	/** 空降助手设置 */
@@ -825,17 +1366,21 @@ export class UI {
 				this.showBSBServers();
 			}, '管理空降助手服务器', '管理', svgNet, '按列表顺序依次尝试，请求失败时自动回退到下一个服务器。<br>※ 首次运行或尚未配置时，会从社区维护的服务器列表拉取可用服务器，并按「服务器地址 + /api/」补全后加入列表。<br>※ 手动添加时需要输入完整前缀（含 <code>https://</code> 与 <code>/api/</code>），不会自动补全。<br>※ 修改服务器后会自动按新列表重新获取当前视频的片段数据。'),
 			this.inputCustom(<'bsb'>'bsb.privateId', '用户私人 ID', {
-				prop: { placeholder: '留空则不传私人 ID，输入后自动计算公开 ID' }
-			}, v => {
-				if (typeof v === 'string') {
-					user.userStatus!.bsb.privateId = v;
-					this.updatePublicIdDisplay();
-				}
-			}, '用于记录贡献的私人 ID', undefined, '设置用于 API 请求的私人 ID。<br>※ 留空则不传私人 ID。<br>※ 输入 < 30 字符：自动计算 MD5 得到 32 位后传给服务器。<br>※ 输入 >= 30 字符：直接传原值。<br>※ 参考：<a href="https://github.com/hanydd/BilibiliSponsorBlock/wiki/API#3-%E7%94%A8%E6%88%B7id%E5%85%AC%E5%BC%80id%E5%92%8C%E7%A7%81%E4%BA%BAid" target="_blank">SponsorBlock API 文档</a>'),
+				prop: { placeholder: '用户标识' }
+			}, () => { },
+				'用于记录贡献的私人 ID', undefined, '设置用于 API 请求的私人 ID。<br>※ 留空将随机生成一个新的私人 ID。<br>※ 输入 < 30 字符：自动计算 MD5 得到 32 位后传给服务器。<br>※ 输入 >= 30 字符：直接传原值。<br>※ 参考：<a href="https://github.com/hanydd/BilibiliSponsorBlock/wiki/API#3-%E7%94%A8%E6%88%B7id%E5%85%AC%E5%BC%80id%E5%92%8C%E7%A7%81%E4%BA%BAid" target="_blank">SponsorBlock API 文档</a>'),
 			this.inputCustom(<'bsb'>'bsb.publicId', '公开 ID', {
-				value: user.userStatus!.bsb.publicId || ''
-			}, v => {},
-			'服务器对外展示的 ID', undefined, '公开 ID 是私人 ID 经过 5000 次循环 SHA-256 计算后的结果。'),
+				value: user.userStatus!.bsb.publicId || '',
+				prop: { readonly: 'readonly' }
+			}, () => { },
+				'服务器对外展示的 ID', undefined, '公开 ID 是私人 ID 经过 5000 次循环 SHA-256 计算后的结果。'),
+			this.button(<'bsb'>'bsb.userInfo', '用户数据', () => {
+				this.showBSBUserInfo();
+			}, '查看提交片段数、节省时间等贡献数据', '查看', svgLineChart, '从服务器获取当前私人 ID 对应用户的统计数据：提交片段数、被忽略片段数、观看次数、节省时间、声望、警告与 VIP 状态。'),
+			this.inputCustom(<'bsb'>'bsb.username', '修改用户名', {
+				prop: { placeholder: '用户名', maxlength: 64, spellcheck: 'false' }
+			}, () => { },
+				'服务器上显示的用户名', undefined, '设置服务器上展示的用户名（最多 64 个字符）。<br>※ 当前用户名会从服务器读取并填入输入框。<br>※ 修改后点击右侧【保存】才会生效，服务器限制每分钟只能修改一次。<br>※ 清空后点击【保存】可恢复为公开 ID。'),
 			this.button(<'bsb'>'bsb.refresh', '刷新片段', () => {
 				sponsorBlock.actions.refresh();
 			}, '重新从服务器获取片段数据', '刷新', svgNet, '强制忽略服务器缓存重新获取当前视频的片段数据。'),
@@ -843,6 +1388,16 @@ export class UI {
 				await this.showBSBSegments();
 			}, '查看并管理当前视频的片段', '查看', svgWarn, '列出当前视频已标注的空降片段，可以点赞/点踩你认为标注质量好或差的片段。点踩后该片段将不再为你显示。'),
 		]);
+		this.addBSBInputSaveButton('bsb.privateId', () => this.saveBSBPrivateId());
+		this.addBSBInputSaveButton('bsb.username', () => this.saveBSBUsername());
+		// 初始化私人 ID（留空时生成随机 32 位 ID；非空时保留用户原始输入），并据此刷新公开 ID
+		const privateId = user.userStatus!.bsb.privateId || bsbGeneratePrivateID();
+		this.getBSBInput('bsb.privateId')?.update({ value: privateId });
+		this.applyBSBPrivateId(privateId);
+		// 用户名需要请求服务器：打开【空降】设置时再读取，避免每次页面加载都发请求
+		this.menuitem.sponsor.addEventListener('click', () => {
+			this.loadBSBUsername();
+		});
 		this.menuitem.sponsor.addCard('分类设定');
 		this.menuitem.sponsor.addSetting(BSB_CATEGORIES.map(d => this.selectCustom(<'bsb'>`bsb.category.${d.name}`, d.label, {
 			value: sponsorBlock.categoryOptionLabel(<any>d.name),
@@ -989,21 +1544,13 @@ export class UI {
 			}, '大陆限定视频反代服务器', undefined, undefined, '解析大陆（一般）视频所用的代理服务器。此项一般是留给海外用户用的。'),
 		], 2);
 		this.menuitem.player.addCard('替换 UPOS 服务器');
-		const upos = Object.keys(UPOS);
 		this.menuitem.player.addSetting([
-			this.select(<'uposReplace'>'uposReplace.th', '泰区', {
-				candidate: upos
-			}, '针对泰国（东南亚）限制视频', undefined, undefined, '泰区服务器 ban 了大陆 ip，所以必须选一个进行替换。卡加载时请酌情切换。'),
-			this.select(<'uposReplace'>'uposReplace.gat', '港澳台', {
-				candidate: ['不替换'].concat(upos)
-			}, '针对港澳台限制视频', undefined, undefined, '港澳台视频服务器一般为大陆外的 Akamai，大陆用户有可能访问不畅，请按需酌情切换。若卡加载请关闭或者换一个。'),
-			this.select(<'uposReplace'>'uposReplace.nor', '一般视频', {
-				candidate: ['不替换'].concat(upos)
-			}, '针对其他视频', undefined, undefined, '一般视频不需要替换，除非分配给您的视频服务器实在不行，请按需酌情切换。若卡加载请关闭或者换一个。'),
-			this.select(<'uposReplace'>'uposReplace.download', '下载', {
-				candidate: ['不替换'].concat(upos)
-			}, '针对下载功能', undefined, undefined, '一般不需要替换，除非屡屡下载 403。若还是 403 请关闭或者换一个。'),
+			this.button(<'uposReplace'>'uposReplace.servers', '服务器设置', () => {
+				this.showUposServers();
+			}, '为泰区、港澳台、一般视频与下载选择 UPOS 服务器，支持测速', '管理', svgNet, '与【空降助手】的服务器设置类似：为不同视频选择 UPOS 服务器，并从 cdn.json 获取、合并新服务器。<br>※ cdn.json 只取【深圳】列表中的 upos-sz- 源，其他地区的源全部舍弃。<br>※ 不再显示地区标签，只按 upos-sz-mirror[xx] 的 xx 硬编码匹配服务商名称；不是该形式或未匹配时不显示标签。<br>※ 内置项目中已收集的 UPOS 服务器始终保留，请求失败不受影响。<br>※ 支持对每个服务器测速（使用当前视频的媒体地址替换主机后请求一段数据），列表会按测速结果实时排序。<br>※ 一般视频、港澳台和下载的选项从上到下依次为：不替换、测速（从当前列表）、智能（从视频地址）、备用（从视频地址）。<br>※ 【测速（从当前列表）】：对每个画质/音频对象取一个标准 /upgcxcode/ 路径，与当前 UPOS 服务器列表里的每个 host 组合测速，把该对象最快 host + 标准路径回填到主地址（备用地址保持原样）。<br>※ 【智能（从视频地址）】：只对当前 playurl 中提取到的优质 host（标准路径 + bilivideo.com + 非 mcdn）测速，按 优质 bilivideo.com（非 mcdn）＞标准（/upgcxcode/ 路径，子项 mcdn＞mountaintoys）＞非标（非 /upgcxcode/ 路径，子项 mcdn＞mountaintoys）的优先级，把最快地址回填到主地址、其余按优先级回填到备用地址；测速失败或候选不足时按静态优先级兜底。<br>※ 【备用（从视频地址）】：使用每个媒体条目自带的 backupurl，把所有带 backupurl 的媒体条目的主备地址都换成 backupurl 里的地址。<br>※ 修改后仅影响之后加载的播放地址。'),
 		], 3);
+		// 首次使用或列表未加载时拉取 cdn.json 并合并新服务器；失败时保留内置列表
+		uposEnsureServers();
 	}
 	/** 下载设置 */
 	protected initSettingDownload() {

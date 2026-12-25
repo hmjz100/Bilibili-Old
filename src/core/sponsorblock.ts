@@ -18,6 +18,15 @@ import {
 const skipBuffer = 0.003;
 /** 片段直达片尾时的回退缓冲 */
 const endTimeSkipBuffer = 0.5;
+/**
+ * 目标时间是否已到达/接近视频末尾。  
+ * 到达或超过片尾，或距片尾不足 {@link endTimeSkipBuffer} 秒；并按时长/目标的整秒值比较，  
+ * 避免 179.999 与 180 这类毫秒级误差把已到片尾误判成“未到末尾”。
+ */
+function isEndTime(time: number, duration: number) {
+	if (!(duration > 1)) return false;
+	return time >= duration - endTimeSkipBuffer || Math.floor(time) >= Math.floor(duration);
+}
 /** 跳过提示停留时长 /s（自动跳过后的撤销提示） */
 const noticeDelay = 2.5;
 /** 手动跳过提示提前量 /s：在片段开始前多久弹出提示 */
@@ -161,6 +170,8 @@ interface BSBPlayer {
 	getDuration(): number;
 	/** 跳转 /s */
 	seek(time: number): void;
+	/** 让播放器执行“播完”操作（进入播完态）；重构播放器与原生旧版播放器均提供 */
+	stop?(): void;
 }
 
 /** 由跳过产生的 seek 记录，用于与用户 seek 区分 */
@@ -618,11 +629,14 @@ class BilibiliSponsorBlock {
 		const player = this.player();
 		if (!player || !this.available) return;
 		const duration = Number(player.getDuration()) || 0;
-		// 片段直达片尾时留一点余量，避免触发播放结束逻辑
-		const target = duration > 1 && Math.abs(end - duration) < endTimeSkipBuffer ? duration - 0.1 : end;
-		const video = this.videoElement();
-		video && markSkipSeek(video, target);
-		player.seek(target);
+		if (isEndTime(end, duration)) {
+			// 目标已到达/接近片尾：普通 seek 会触发播放器卡加载并回到开头，改为直接进入播完态
+			this.finishAtEnd(duration);
+		} else {
+			const video = this.videoElement();
+			video && markSkipSeek(video, end);
+			player.seek(end);
+		}
 		if (shouldAutoSkip(segment)) {
 			this.countSkipped([segment]);
 			this.noticeSkipped(segment);
@@ -631,6 +645,47 @@ class BilibiliSponsorBlock {
 		}
 		// 跳过会触发 seeking 事件，此处重新排一次调度（撤销弹窗不应被自身跳转关闭）
 		this.startSchedule();
+	}
+	/**
+	 * 已到片尾时的跳过：不走普通 seek，直接让播放器执行“播完”操作并把进度条调整到末尾。  
+	 * 播放器的普通 seek 在片尾附近会卡在加载态并回到开头；调用 `stop()` 会让播放器进入播完态  
+	 * （重构播放器与原生旧版播放器均支持），随后直接设置播放进度与进度条到末尾。
+	 */
+	protected finishAtEnd(duration: number) {
+		const player = this.player();
+		const video = this.videoElement();
+		const target = duration || Number(player?.getDuration()) || 0;
+		// 标记为跳过产生的定位，避免被误判为用户手动拖动
+		video && markSkipSeek(video, target);
+		// 让播放器执行“播完”操作，进入播完态
+		if (player && typeof player.stop === 'function') {
+			try {
+				player.stop();
+			} catch (e) {
+				debug.warn('空降助手：播放器播完操作失败', e);
+			}
+		}
+		if (!video) return;
+		// 等播放器的“播完”状态稳定后，再把播放进度与进度条拉到末尾
+		// （立即设置可能被播放器收尾时的内部 seek 覆盖）
+		window.setTimeout(() => {
+			const currentVideo = this.videoElement();
+			if (!currentVideo || !currentVideo.isConnected) return;
+			const endTime = Number(currentVideo.duration) || target;
+			// 期间用户已恢复播放或跳离片尾：不再调整
+			if (!currentVideo.paused || currentVideo.ended || Math.abs(currentVideo.currentTime - endTime) > 2) return;
+			try {
+				currentVideo.currentTime = endTime;
+			} catch (e) {
+				debug.warn('空降助手：调整进度到末尾失败', e);
+			}
+			try {
+				const progressBar = (<any>window).player?.controller?.progressBar;
+				if (progressBar && typeof progressBar.updateVideoTime === 'function') {
+					progressBar.updateVideoTime(target, target);
+				}
+			} catch { }
+		}, 150);
 	}
 	/** 统计并上报 */
 	protected countSkipped(segments: SBTime[]) {

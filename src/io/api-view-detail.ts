@@ -1,5 +1,6 @@
 import { objUrl } from "../utils/format/url";
 import { IAidDatail, jsonCheck } from "./api";
+import { normalizeCoinCopyright } from "./api-coin";
 import { URLS } from "./urls";
 
 export class ApiViewDetail {
@@ -24,7 +25,10 @@ export async function apiViewDetail(aid: number) {
         aid
     }));
     const json = await response.json();
-    return <IApiViewDetailResponse>jsonCheck(json).data;
+    const data = <IApiViewDetailResponse>jsonCheck(json).data;
+    // 旧版页面（如合集切P）更新视频信息时同样依赖 copyright 计算投币上限
+    if (data && data.View) data.View.copyright = <any>normalizeCoinCopyright(data.View.copyright);
+    return data;
 }
 
 interface IOfficial {

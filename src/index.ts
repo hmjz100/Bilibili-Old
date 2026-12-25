@@ -35,6 +35,7 @@ import { PageTv } from './page/channel/tv';
 import { PageDocumentary } from './page/channel/documentary';
 import { loginExit } from './page/logout';
 import { sponsorBlock } from './core/sponsorblock';
+import { coinHook } from './io/api-coin';
 
 /**
  * 幂等守卫
@@ -52,6 +53,8 @@ if (window.__BLOD_BOOTED__ !== _Slug_) {
 
 function bootstrap() {
 	document.domain = 'bilibili.com';
+	// 修复旧版页面投币请求缺少 csrf 导致投币失败的问题（全局 hook，仅补全参数）
+	coinHook();
 
 	// 提取版本哈希（仅限用户脚本）
 	BLOD.version = _Slug_ || GM.info?.script?.version?.slice?.(-40);
