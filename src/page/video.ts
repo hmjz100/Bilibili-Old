@@ -60,6 +60,11 @@ export class PageVideo extends Page {
 		this.tagTopic();
 		this.menuConfig();
 		this.ancientHeader();
+		// 修复旧版样式在 1400px 宽度临界点：.bili-wrapper 按 980px、.video-info-m 按 800px 同时命中，
+		// 导致右侧 UP 主信息（含头像）被挤到标题下方。宽度不超过 1400px 时左侧信息应为 640px。
+		poll(() => document.querySelector('#viewbox_report'), () =>
+			addCss('@media screen and (max-width:1400px){.bili-wrapper .video-info-m{width:640px !important}}', 'video-info-width')
+		);
 		this.hyperLink();
 		this.embedPlayer();
 		this.elecShow();

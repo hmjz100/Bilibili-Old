@@ -14,6 +14,7 @@ export function alert(msg: string | string[], title?: string, buttons?: IButton[
     isArray(msg) || (msg = [msg]);
     msg = msg.join('</br>');
     const popup = new PopupBox();
+    document.body.appendChild(popup);
     popup.fork = fork;
     popup.setAttribute('style', 'max-width: 400px; max-height: 300px;line-height: 16px;');
     popup.innerHTML = `<div style="text-align: center;font-size: 16px;font-weight: bold;margin-bottom: 10px;">

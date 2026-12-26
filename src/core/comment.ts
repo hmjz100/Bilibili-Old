@@ -87,7 +87,7 @@ interface CommentPictureItem {
 	id: number;
 	file: File;
 	objectUrl: string;
-	status: 'uploading' | 'done' | 'error';
+	status: 'pending' | 'uploading' | 'done' | 'error';
 	data?: CommentPictureUpload;
 }
 
@@ -129,7 +129,7 @@ function renderCommentPictures(box: Element) {
 		img.src = item.objectUrl;
 		img.alt = '';
 		el.appendChild(img);
-		if (item.status !== 'done') {
+		if (item.status === 'uploading' || item.status === 'error') {
 			const tip = document.createElement('span');
 			tip.className = 'comment-picture-tip';
 			tip.textContent = item.status === 'uploading' ? '上传中...' : '上传失败';
@@ -174,38 +174,50 @@ async function uploadCommentPicture(file: File): Promise<CommentPictureUpload> {
 	return json.data;
 }
 
-/** 开始上传一张图片并更新输入框中的状态 */
-function uploadCommentPictureItem(box: Element, state: CommentPictureState, item: CommentPictureItem) {
-	uploadCommentPicture(item.file).then(data => {
-		if (!state.items.includes(item)) return;
-		item.data = data;
-		item.status = 'done';
-		renderCommentPictures(box);
-	}, (e: any) => {
-		if (!state.items.includes(item)) return;
-		item.status = 'error';
-		debug.error('评论图片上传失败', e);
-		toast.error('图片上传失败', e?.message || String(e));
-		renderCommentPictures(box);
+/** 点击发送后再上传尚未上传（或上次上传失败）的图片，并更新输入框中的状态 */
+async function uploadPendingCommentPictures(box: Element, state: CommentPictureState) {
+	const pending = state.items.filter(item => item.status === 'pending' || item.status === 'error');
+	if (!pending.length) return;
+	pending.forEach(item => {
+		item.status = 'uploading';
+		item.data = undefined;
 	});
+	renderCommentPictures(box);
+	await Promise.all(pending.map(async item => {
+		try {
+			const data = await uploadCommentPicture(item.file);
+			if (!state.items.includes(item)) return;
+			item.data = data;
+			item.status = 'done';
+		} catch (e: any) {
+			if (!state.items.includes(item)) return;
+			item.status = 'error';
+			debug.error('评论图片上传失败', e);
+			toast.error('图片上传失败', e?.message || String(e));
+		}
+		if (state.items.includes(item)) renderCommentPictures(box);
+	}));
 }
 
 /**
  * 发送带图评论：新版接口要求 multipart/form-data，`pictures` 为上传结果数组的 JSON 字符串；  
  * 图片上传走动态图片接口 `upload_bfs`（支持 gif），文本内容可以为空（只发图片）。
  */
-function sendCommentWithPictures(me: any, target: any, opt: any, cb: any, box: Element, state: CommentPictureState) {
+async function sendCommentWithPictures(me: any, target: any, opt: any, cb: any, box: Element, state: CommentPictureState) {
 	const $ = (<any>window).$;
 	const $target = $(target);
 	const btn = $target.find('.comment-submit');
 	const ta = $target.find('textarea');
-	if (state.items.some(item => item.status === 'uploading')) {
-		toast.warning('图片还在上传中，请稍候');
-		return;
-	}
-	if (state.items.some(item => item.status === 'error')) {
-		toast.warning('有图片上传失败，请移除后再发送');
-		return;
+	if (btn.hasClass('disabled')) return;
+	if (!state.items.length) return;
+	// 点击发送后才真正上传图片
+	if (state.items.some(item => item.status !== 'done' || !item.data)) {
+		btn.text('上传中').addClass('disabled');
+		await uploadPendingCommentPictures(box, state);
+		if (state.items.some(item => item.status !== 'done' || !item.data)) {
+			btn.text('发表评论').removeClass('disabled');
+			return;
+		}
 	}
 	const pictures = state.items.filter(item => item.status === 'done' && item.data).map(item => ({
 		img_src: item.data!.image_url,
@@ -213,8 +225,10 @@ function sendCommentWithPictures(me: any, target: any, opt: any, cb: any, box: E
 		img_height: item.data!.image_height,
 		img_size: item.data!.img_size
 	}));
-	if (!pictures.length) return;
-	if (btn.hasClass('disabled')) return;
+	if (!pictures.length) {
+		btn.text('发表评论').removeClass('disabled');
+		return;
+	}
 	const rawMsg = String(opt.msg ?? '');
 	const mg = rawMsg.replace(/\　{5,}/g, '　　　').replace(/\n{3,}/g, '\n\n\n') || rawMsg;
 	const message = (me.isSubReply ? (me.atMsg || '') : '') + mg;
@@ -1035,11 +1049,10 @@ export class Comment {
 							id: ++commentPictureSeed,
 							file,
 							objectUrl: URL.createObjectURL(file),
-							status: 'uploading'
+							status: 'pending'
 						};
 						state.items.push(item);
 						renderCommentPictures(box);
-						uploadCommentPictureItem(box, state, item);
 					}
 				});
 				box.appendChild(created);

@@ -57,7 +57,6 @@ export class PopupBox extends HTMLElement implements CustomElementsInterface {
         this._fork.innerHTML = svgFork;
         this._fork.addEventListener("click", () => this.remove());
         this.clickOutRemove = new ClickOutRemove(this);
-        document.body.appendChild(this);
     }
     insertAdjacentElement(where: InsertPosition, element: Element) {
         this._contain.insertAdjacentElement(where, element);
