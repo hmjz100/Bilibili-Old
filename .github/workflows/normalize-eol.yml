@@ -1,0 +1,33 @@
+name: 规范化文本行尾
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  normalize:
+    name: 规范化文本行尾
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检查仓库
+        uses: actions/checkout@v7
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v7
+
+      - name: 规范化文本文件
+        run: node scripts/normalize-eol.mjs
+
+      - name: 提交并推送
+        run: |
+          if git diff --quiet; then
+            echo "无需规范化"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "自动：规范化\n\n统一规范化文件"
+          git push origin "HEAD:${GITHUB_REF_NAME}"

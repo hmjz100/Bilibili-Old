@@ -1,6 +1,8 @@
-# 默认按文本处理（CRLF）；下面的二进制例外必须写在后面才能覆盖这一行，
-# 否则图片/字体里的 0x0A 会被当成换行改写，文件损坏
-* text working-tree-encoding=UTF-8 eol=crlf tabwidth=4
+# 原样存储（禁止任何换行符/编码转换）：仓库内与工作区统一为 UTF-8 无 BOM + CRLF + 无末尾换行。
+# 文本由 scripts/normalize-eol.mjs 维护：本地手动运行；云端在合并 Dependabot PR 后由
+# .github/workflows/normalize-eol.yml 自动执行。
+# 不要改回 text/eol/working-tree-encoding 转换：Dependabot 会绕过 .gitattributes 提交 CRLF blob，造成幽灵更改。
+* -text tabwidth=4
 dist/**/* linguist-generated=true
 *.user.js linguist-generated=true
 *.jpg binary -working-tree-encoding -eol
